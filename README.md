@@ -37,7 +37,7 @@ Use **[Obtainium](https://github.com/ImranR98/Obtainium)** to download and keep 
 4. Tap **Add**, then **Install** — Obtainium will track and deliver future APK releases automatically.
 
 ### Option 2: Direct APK Download
-1. Go to the **[GitHub Releases](https://github.com/Cexey/AetherRouter/releases)** page (latest: **[AetherRouter 9.0](https://github.com/Cexey/AetherRouter/releases/tag/AetherRouter)**).
+1. Go to the **[GitHub Releases](https://github.com/Cexey/AetherRouter/releases)** page (latest: **[AetherRouter v1.0.0](https://github.com/Cexey/AetherRouter/releases/tag/AetherRouter)**).
 2. Download the `.apk` file under **Assets**.
 3. Open the downloaded `.apk` on your Android device (allow *Install unknown apps* if prompted).
 
