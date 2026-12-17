@@ -2,4 +2,6 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="shared_exports" path="exports/" />
     <files-path name="vault_media" path="media/" />
+    <files-path name="creations_media" path="creations/" />
+    <files-path name="mcp_media" path="mcp_media/" />
 </paths>

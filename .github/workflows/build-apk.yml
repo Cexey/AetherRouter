@@ -13,21 +13,22 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repo
+      - name: Checkout Live Repo
         uses: actions/checkout@v4
 
-      - name: Unzip AI Studio Project
+      - name: Resolve Version & Sync Release Tag
         run: |
-          mkdir -p src_build
-          ZIP_FILE=$(ls *.zip | head -n 1)
-          unzip -q "$ZIP_FILE" -d src_build
-          GRADLE_FILE=$(find src_build -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" -o -name "build.gradle.kts" \) | head -n 1)
-          PROJECT_DIR=$(dirname "$GRADLE_FILE")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
-          echo "Found project at: $PROJECT_DIR"
-                    sed -i 's/versionName = ".*"/versionName = "1.0.0"/g' "$PROJECT_DIR/app/build.gradle.kts"
-          sed -i 's/versionName ".*"/versionName "1.0.0"/g' "$PROJECT_DIR/app/build.gradle" 2>/dev/null || true
-          
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF#refs/tags/v}"
+            echo "Syncing versionName to Git release tag: ${TAG_VERSION}"
+            sed -i -E "s/versionName = \"[^\"]+\"/versionName = \"${TAG_VERSION}\"/" app/build.gradle.kts
+            VERSION_NAME="${TAG_VERSION}"
+          else
+            VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)
+            VERSION_NAME="${VERSION_NAME:-2.0.0}"
+          fi
+          echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "Building AetherRouter v${VERSION_NAME}"
 
       - name: Setup Java 21
         uses: actions/setup-java@v4
@@ -35,20 +36,29 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      - name: Accept Android SDK Licenses
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -n "$SDK_DIR" ] && [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 9.3.1
 
-      - name: Generate Debug Keystore
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Restore Consistent Debug Keystore
         run: |
-          if [ ! -f "debug.keystore" ]; then
+          if [ -f "debug.keystore.base64" ]; then
+            echo "Decoding saved debug.keystore.base64 so updates preserve existing app data"
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ ! -f "debug.keystore" ]; then
+            echo "Generating fallback debug.keystore"
             keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Build Clean APK
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Build Debug APK
         run: |
           if [ -f "./gradlew" ]; then
             chmod +x gradlew
@@ -57,15 +67,28 @@ jobs:
             gradle assembleDebug
           fi
 
+      - name: Package Versioned APK
+        run: |
+          mkdir -p dist
+          APK_SOURCE=$(find app/build/outputs/apk/debug -maxdepth 2 -name "*.apk" | head -n 1)
+          if [ -z "$APK_SOURCE" ]; then
+            echo "Error: No debug APK found after Gradle build"
+            exit 1
+          fi
+          TARGET_APK="dist/AetherRouter-v${VERSION_NAME}-debug.apk"
+          cp "$APK_SOURCE" "$TARGET_APK"
+          echo "Packaged APK: $TARGET_APK"
+          ls -lh "$TARGET_APK"
+
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AetherRouter-Clean-APK
-          path: ${{ env.PROJECT_DIR }}/**/build/outputs/apk/debug/*.apk
+          name: AetherRouter-v${{ env.VERSION_NAME }}-APK
+          path: dist/AetherRouter-v${{ env.VERSION_NAME }}-debug.apk
 
       - name: Attach APK to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: ${{ env.PROJECT_DIR }}/**/build/outputs/apk/debug/*.apk
+          files: dist/AetherRouter-v${{ env.VERSION_NAME }}-debug.apk

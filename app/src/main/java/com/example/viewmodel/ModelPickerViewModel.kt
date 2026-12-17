@@ -4,10 +4,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.PreferencesRepository
+import com.example.data.model.CustomLlmProvider
 import com.example.data.model.ModelInfo
 import com.example.data.model.ModelPickerMemory
 import com.example.data.model.ModelSortMode
 import com.example.data.repository.VaultRepository
+import com.example.network.RestMediaConnectorClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -16,6 +18,13 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+data class ModelProviderTab(
+    val id: String, // "all" | "openrouter" | customProvider.id
+    val label: String,
+    val modelCount: Int,
+    val isCustom: Boolean = false,
+)
 
 sealed interface ModelPickerRow {
     val key: String
@@ -30,13 +39,16 @@ sealed interface ModelPickerRow {
     data class ModelCard(
         val model: ModelInfo,
     ) : ModelPickerRow {
-        override val key: String = "model_${model.id}"
+        override val key: String = "model_${model.providerId}_${model.id}"
     }
 }
 
 data class ModelPickerUiState(
     val memory: ModelPickerMemory = ModelPickerMemory(),
     val isMemoryHydrated: Boolean = false,
+    val providerTabs: List<ModelProviderTab> = emptyList(),
+    val selectedProviderId: String = "openrouter",
+    val customProviders: List<CustomLlmProvider> = emptyList(),
     val rows: List<ModelPickerRow> = emptyList(),
     val companies: List<String> = emptyList(),
     val totalModels: Int = 0,
@@ -48,11 +60,13 @@ data class ModelPickerUiState(
 class ModelPickerViewModel(
     private val vaultRepository: VaultRepository,
     private val preferencesRepository: PreferencesRepository,
+    private val restMediaClient: RestMediaConnectorClient,
 ) : ViewModel() {
 
     private val isRefreshing = MutableStateFlow(false)
     private val statusMessage = MutableStateFlow<String?>(null)
     private val isHydrated = MutableStateFlow(false)
+    private val selectedProviderId = MutableStateFlow("openrouter")
 
     init {
         viewModelScope.launch {
@@ -67,21 +81,53 @@ class ModelPickerViewModel(
         }
     }
 
+    private data class PickerExtras(
+        val hydrated: Boolean,
+        val refreshing: Boolean,
+        val message: String?,
+        val selectedProvider: String,
+    )
+
     val uiState: StateFlow<ModelPickerUiState> = combine(
         vaultRepository.observeModels(),
+        vaultRepository.observeCustomLlmProviders(),
         preferencesRepository.modelPickerMemory,
-        isHydrated,
-        isRefreshing,
-        statusMessage,
-    ) { models, memory, hydrated, refreshing, message ->
-        val companies = models.map { it.company }.distinct().sorted()
+        combine(isHydrated, isRefreshing, statusMessage, selectedProviderId) { h, r, m, p ->
+            PickerExtras(h, r, m, p)
+        },
+    ) { openRouterModels, customProviders, memory, extras ->
+        val enabledCustom = customProviders.filter { it.isEnabled }
+        val customModels = enabledCustom.flatMap { it.models }
+        val allModels = openRouterModels + customModels
+
+        val validTabIds = setOf("all", "openrouter") + enabledCustom.map { it.id }.toSet()
+        val effectiveProviderId = if (extras.selectedProvider in validTabIds) extras.selectedProvider else "openrouter"
+
+        val providerTabs = buildList {
+            if (enabledCustom.isNotEmpty()) {
+                add(ModelProviderTab(id = "all", label = "All", modelCount = allModels.size, isCustom = false))
+            }
+            add(ModelProviderTab(id = "openrouter", label = "OpenRouter", modelCount = openRouterModels.size, isCustom = false))
+            enabledCustom.forEach { p ->
+                add(ModelProviderTab(id = p.id, label = p.name, modelCount = p.models.size, isCustom = true))
+            }
+        }
+
+        val scopedModels = when (effectiveProviderId) {
+            "all" -> allModels
+            "openrouter" -> openRouterModels
+            else -> enabledCustom.firstOrNull { it.id == effectiveProviderId }?.models.orEmpty()
+        }
+
+        val companies = scopedModels.map { it.company }.distinct().sorted()
         val query = memory.searchQuery.trim().lowercase()
 
-        val filtered = models.filter { m ->
+        val filtered = scopedModels.filter { m ->
             val matchesQuery = query.isEmpty() ||
                 m.name.lowercase().contains(query) ||
                 m.id.lowercase().contains(query) ||
                 m.company.lowercase().contains(query) ||
+                m.providerName.lowercase().contains(query) ||
                 m.description.lowercase().contains(query)
 
             val matchesCompany = memory.selectedCompany.isEmpty() ||
@@ -148,13 +194,16 @@ class ModelPickerViewModel(
 
         ModelPickerUiState(
             memory = memory,
-            isMemoryHydrated = hydrated,
+            isMemoryHydrated = extras.hydrated,
+            providerTabs = providerTabs,
+            selectedProviderId = effectiveProviderId,
+            customProviders = enabledCustom,
             rows = rows,
             companies = companies,
-            totalModels = models.size,
+            totalModels = scopedModels.size,
             filteredModels = sorted.size,
-            isRefreshing = refreshing,
-            statusMessage = message,
+            isRefreshing = extras.refreshing,
+            statusMessage = extras.message,
         )
     }
         .flowOn(Dispatchers.Default)
@@ -163,6 +212,10 @@ class ModelPickerViewModel(
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = ModelPickerUiState(),
         )
+
+    fun selectProviderTab(providerId: String) {
+        selectedProviderId.value = providerId
+    }
 
     fun updateSearchQuery(query: String) {
         viewModelScope.launch {
@@ -253,17 +306,62 @@ class ModelPickerViewModel(
 
     fun refreshCatalogFromOpenRouter() {
         if (isRefreshing.value) return
+        val tabId = selectedProviderId.value
         viewModelScope.launch {
             isRefreshing.value = true
             statusMessage.value = null
-            val key = preferencesRepository.getDecryptedApiKey()
-            val result = vaultRepository.refreshModelsFromOpenRouter(key)
-            result.onSuccess { count ->
-                statusMessage.value = "Synced $count live models from OpenRouter"
-            }.onFailure { err ->
-                statusMessage.value = "Could not sync catalog: ${err.message ?: "Offline"}"
+            if (tabId == "openrouter" || tabId == "all") {
+                val key = preferencesRepository.getDecryptedApiKey()
+                val result = vaultRepository.refreshModelsFromOpenRouter(key)
+                result.onSuccess { count ->
+                    statusMessage.value = "Synced $count live models from OpenRouter"
+                }.onFailure { err ->
+                    statusMessage.value = "Could not sync catalog: ${err.message ?: "Offline"}"
+                }
+            } else {
+                val provider = vaultRepository.getCustomLlmProvidersOnce().firstOrNull { it.id == tabId }
+                if (provider != null) {
+                    val keys = vaultRepository.getVaultApiKeysOnce()
+                    val res = restMediaClient.syncCustomProviderModels(provider, keys)
+                    res.onSuccess { fetched ->
+                        val merged = (fetched + provider.models.filter { existing -> fetched.none { it.id == existing.id } })
+                        vaultRepository.upsertCustomLlmProvider(
+                            provider.copy(models = merged, lastSyncedAt = System.currentTimeMillis()),
+                        )
+                        statusMessage.value = "Synced ${fetched.size} model(s) from ${provider.name}"
+                    }.onFailure { err ->
+                        statusMessage.value = "Sync failed for ${provider.name}: ${err.message}"
+                    }
+                }
             }
             isRefreshing.value = false
+        }
+    }
+
+    fun addManualModelToCustomProvider(
+        providerId: String,
+        modelId: String,
+        displayName: String,
+        supportsImageOutput: Boolean = false,
+    ) {
+        val cleanId = modelId.trim()
+        if (cleanId.isEmpty()) return
+        viewModelScope.launch {
+            val provider = vaultRepository.getCustomLlmProvidersOnce().firstOrNull { it.id == providerId } ?: return@launch
+            val newModel = ModelInfo(
+                id = cleanId,
+                name = displayName.trim().ifBlank { cleanId },
+                company = provider.name,
+                providerId = provider.id,
+                providerName = provider.name,
+                supportsVision = true,
+                supportsTools = !supportsImageOutput,
+                supportsImageOutput = supportsImageOutput,
+                fetchedAt = System.currentTimeMillis(),
+            )
+            val updated = provider.models.filterNot { it.id == cleanId } + newModel
+            vaultRepository.upsertCustomLlmProvider(provider.copy(models = updated))
+            statusMessage.value = "Added $cleanId to ${provider.name}"
         }
     }
 
@@ -277,6 +375,7 @@ class ModelPickerViewModel(
             return ModelPickerViewModel(
                 vaultRepository = container.vaultRepository,
                 preferencesRepository = container.preferencesRepository,
+                restMediaClient = container.restMediaClient,
             ) as T
         }
     }

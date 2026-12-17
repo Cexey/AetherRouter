@@ -66,8 +66,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.ImageLoader
+import com.example.data.model.ActiveMcpToolExecution
 import com.example.data.model.ChatAttachment
 import com.example.data.model.CustomSticker
+import com.example.data.model.McpPromptDef
+import com.example.data.model.McpServerConfig
 import com.example.data.model.OpenRouterAlertState
 import com.example.data.model.SlashPromptTemplate
 import com.example.ui.theme.LiveWebActiveColor
@@ -83,6 +86,7 @@ fun ChatComposerPanel(
     customStickers: List<CustomSticker>,
     smartReplies: List<String>,
     slashTemplates: List<SlashPromptTemplate> = emptyList(),
+    mcpPrompts: List<Pair<McpServerConfig, McpPromptDef>> = emptyList(),
     imageLoader: ImageLoader,
     isStreaming: Boolean,
     isProcessingAttachment: Boolean,
@@ -104,6 +108,8 @@ fun ChatComposerPanel(
     openRouterAlert: OpenRouterAlertState? = null,
     onDismissAlert: () -> Unit = {},
     onOpenUsageStudio: () -> Unit = {},
+    activeMcpExecution: ActiveMcpToolExecution? = null,
+    onCancelActiveMcp: () -> Unit = {},
     onRemoveStagedAttachment: (String) -> Unit,
     onRichKeyboardMedia: (List<Uri>) -> Unit,
     onAttachSticker: (CustomSticker) -> Unit,
@@ -189,6 +195,13 @@ fun ChatComposerPanel(
                     )
                 }
 
+                if (activeMcpExecution != null) {
+                    ActiveMcpExecutionBanner(
+                        execution = activeMcpExecution,
+                        onCancel = onCancelActiveMcp,
+                    )
+                }
+
                 if (!hasApiKey) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -223,6 +236,7 @@ fun ChatComposerPanel(
                     SlashCommandPalette(
                         query = text,
                         customTemplates = slashTemplates,
+                        mcpPrompts = mcpPrompts,
                         onSelectCommand = { entry ->
                             when (entry) {
                                 is SlashCommandEntry.CustomTemplate -> {

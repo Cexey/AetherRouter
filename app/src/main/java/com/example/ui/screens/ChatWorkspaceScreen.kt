@@ -52,6 +52,7 @@ import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.PermMedia
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -100,6 +101,10 @@ import com.example.core.LiveClockProvider
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
 import com.example.data.model.Folder
+import com.example.data.model.InlineMediaAsset
+import com.example.data.model.McpPromptDef
+import com.example.data.model.McpServerConfig
+import com.example.data.model.MediaCreation
 import com.example.data.model.WebSearchMode
 import com.example.ui.components.AetherCrystalEmblem
 import com.example.ui.components.aetherCardBorder
@@ -117,12 +122,17 @@ import com.example.ui.components.GitHubStudioOverlay
 import com.example.ui.components.InAppBrowserOverlay
 import com.example.ui.components.LinkActionChooserSheet
 import com.example.ui.components.LiveArtifactPreviewOverlay
+import com.example.ui.components.McpCostConfirmationDialog
+import com.example.ui.components.McpJsonImportExportDialog
+import com.example.ui.components.McpPromptArgumentsDialog
 import com.example.ui.components.McpToolsHubOverlay
+import com.example.ui.components.MediaCreationsStudioOverlay
 import com.example.ui.components.ModelCompareOverlay
 import com.example.ui.components.ModelPickerOverlay
 import com.example.ui.components.MoveToFolderDialog
 import com.example.ui.components.PersonaStudioOverlay
 import com.example.ui.components.ProjectFolderDialog
+import com.example.ui.components.QuickVisualEditorOverlay
 import com.example.ui.components.SlashCommandEntry
 import com.example.ui.components.SlashTemplatesManagerDialog
 import com.example.ui.components.StreamingAssistantBubble
@@ -183,6 +193,10 @@ fun ChatWorkspaceScreen(
     var showVoiceMode by remember { mutableStateOf(false) }
     var showUsageStudio by remember { mutableStateOf(false) }
     var showGitHubStudio by remember { mutableStateOf(false) }
+    var showMediaStudio by remember { mutableStateOf(false) }
+    var editingCreationForVisualEditor by remember { mutableStateOf<MediaCreation?>(null) }
+    var showMcpImportExport by remember { mutableStateOf(false) }
+    var pendingMcpPromptArgs by remember { mutableStateOf<Pair<McpServerConfig, McpPromptDef>?>(null) }
     var showVaultSheet by remember { mutableStateOf(false) }
     var showWebSamplerSheet by remember { mutableStateOf(false) }
     var showAttachUrlDialog by remember { mutableStateOf(false) }
@@ -193,6 +207,22 @@ fun ChatWorkspaceScreen(
 
     var pendingSafExportContent by remember { mutableStateOf<String?>(null) }
     var pendingImportPassphrase by remember { mutableStateOf("") }
+
+    val hasActiveProviderAccess = remember(
+        uiState.preferences.hasApiKey,
+        uiState.activeConversation?.providerId,
+        uiState.activeModel?.providerId,
+        uiState.customLlmProviders,
+    ) {
+        val activeProvId = uiState.activeConversation?.providerId
+            ?: uiState.activeModel?.providerId
+            ?: "openrouter"
+        if (activeProvId != "openrouter") {
+            uiState.customLlmProviders.any { it.id == activeProvId && it.isEnabled }
+        } else {
+            uiState.preferences.hasApiKey
+        }
+    }
 
     // Zero-Permission Photo Picker (Photos, GIFs & Stickers)
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -247,6 +277,34 @@ fun ChatWorkspaceScreen(
     ) { uri ->
         if (uri != null) {
             chatViewModel.importPersonaFromUri(uri)
+        }
+    }
+
+    // Zero-Permission Photo Picker for Media Creations Studio Import (Photos & Videos)
+    val mediaStudioImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            chatViewModel.importLocalCreationUri(uri)
+        }
+    }
+
+    // SAF OpenDocument for standard mcp.json import
+    val mcpImportSafLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            }.onSuccess { raw ->
+                if (!raw.isNullOrBlank()) {
+                    chatViewModel.importMcpServersJson(raw)
+                } else {
+                    chatViewModel.showSnackbar("Selected mcp.json file was empty")
+                }
+            }.onFailure { err ->
+                chatViewModel.showSnackbar("Failed to read mcp.json: ${err.message}")
+            }
         }
     }
 
@@ -381,6 +439,11 @@ fun ChatWorkspaceScreen(
                     chatViewModel.clearGitHubPendingPush()
                     showGitHubStudio = true
                 },
+                onOpenMediaStudio = {
+                    if (closeAfter) scope.launch { drawerState.close() }
+                    showMediaStudio = true
+                },
+                mediaCreationsCount = uiState.mediaCreations.size,
                 use24HourClock = uiState.preferences.use24HourClock,
                 nowEpochMillis = uiState.clock.epochMillis,
             )
@@ -398,6 +461,7 @@ fun ChatWorkspaceScreen(
                         onOpenModelPicker = { showModelPicker = true },
                         onOpenPersonaStudio = { showPersonaStudio = true },
                         onOpenMcpHub = { showMcpHub = true },
+                        onToggleMcpTools = chatViewModel::toggleMcpToolsForActiveChat,
                         onToggleWebSearch = chatViewModel::toggleQuickWebSearch,
                         onCompressContext = chatViewModel::compressActiveConversationContext,
                         onOpenVaultSettings = { showVaultSheet = true },
@@ -411,11 +475,12 @@ fun ChatWorkspaceScreen(
                         customStickers = uiState.customStickers,
                         smartReplies = uiState.smartReplies,
                         slashTemplates = uiState.slashTemplates,
+                        mcpPrompts = uiState.mcpSlashPrompts,
                         imageLoader = animatedImageLoader,
                         isStreaming = uiState.streaming.isStreaming,
                         isProcessingAttachment = uiState.isProcessingAttachment,
                         isFetchingWebpage = uiState.isFetchingWebpage,
-                        hasApiKey = uiState.preferences.hasApiKey,
+                        hasApiKey = hasActiveProviderAccess,
                         onTextChange = chatViewModel::updateComposerText,
                         onSend = { chatViewModel.sendMessage() },
                         onStop = chatViewModel::stopStreaming,
@@ -431,6 +496,13 @@ fun ChatWorkspaceScreen(
                                 SlashCommandEntry.NewChat -> chatViewModel.startNewConversation()
                                 SlashCommandEntry.ClearChat -> chatViewModel.clearActiveConversationMessages()
                                 is SlashCommandEntry.CustomTemplate -> Unit
+                                is SlashCommandEntry.McpPrompt -> {
+                                    if (entry.prompt.arguments.isEmpty()) {
+                                        chatViewModel.resolveMcpSlashPrompt(entry.server, entry.prompt, emptyMap())
+                                    } else {
+                                        pendingMcpPromptArgs = entry.server to entry.prompt
+                                    }
+                                }
                             }
                         },
                         onManageSlashTemplatesClick = { showSlashTemplatesDialog = true },
@@ -456,6 +528,8 @@ fun ChatWorkspaceScreen(
                             showUsageStudio = true
                             chatViewModel.refreshUsageAndActivity(silent = true)
                         },
+                        activeMcpExecution = uiState.activeMcpExecution,
+                        onCancelActiveMcp = chatViewModel::cancelActiveMcpExecution,
                         onRemoveStagedAttachment = chatViewModel::removeStagedAttachment,
                         onRichKeyboardMedia = { uris -> chatViewModel.addAttachmentsFromUris(uris) },
                         onAttachSticker = chatViewModel::attachCustomSticker,
@@ -479,12 +553,13 @@ fun ChatWorkspaceScreen(
                     onOpenModelCompare = { showModelCompare = true },
                     onOpenPersonaStudio = { showPersonaStudio = true },
                     onOpenMcpHub = { showMcpHub = true },
+                    onOpenMediaStudio = { showMediaStudio = true },
                     onOpenAppearanceStudio = { showAppearanceStudio = true },
                     onOpenWebSampler = { showWebSamplerSheet = true },
                     onClearContextSummary = chatViewModel::clearContextSummary,
                     onQuickPrompt = { prompt ->
                         chatViewModel.updateComposerText(prompt)
-                        if (uiState.preferences.hasApiKey) {
+                        if (hasActiveProviderAccess) {
                             chatViewModel.sendMessage(prompt)
                         } else {
                             showVaultSheet = true
@@ -517,6 +592,8 @@ fun ChatWorkspaceScreen(
                     onRegenerate = chatViewModel::regenerateAssistantMessage,
                     onEdit = { editingMessage = it },
                     onDelete = { chatViewModel.deleteMessage(it.id) },
+                    onSaveMediaAsset = chatViewModel::saveInlineMediaAsset,
+                    onRetryTool = chatViewModel::retryFailedToolMessage,
                 )
             }
         }
@@ -571,6 +648,15 @@ fun ChatWorkspaceScreen(
                 onSaveScrollPosition = modelPickerViewModel::saveScrollPosition,
                 onToggleModelFavorite = modelPickerViewModel::toggleModelFavorite,
                 onRefreshCatalog = modelPickerViewModel::refreshCatalogFromOpenRouter,
+                onSelectProviderTab = modelPickerViewModel::selectProviderTab,
+                onAddManualModel = { providerId, modelId, displayName, supportsImageOutput ->
+                    modelPickerViewModel.addManualModelToCustomProvider(
+                        providerId = providerId,
+                        modelId = modelId,
+                        displayName = displayName,
+                        supportsImageOutput = supportsImageOutput,
+                    )
+                },
             )
         }
 
@@ -647,13 +733,89 @@ fun ChatWorkspaceScreen(
         if (showMcpHub) {
             McpToolsHubOverlay(
                 servers = uiState.mcpServers,
-                enabledServerIdsForChat = uiState.activeConversation?.enabledMcpServerIds ?: emptyList(),
-                syncingServerId = uiState.isSyncingMcpServerId,
+                vaultApiKeys = uiState.vaultApiKeys,
+                isMcpToolsActiveForChat = uiState.isMcpToolsActiveForChat,
+                syncingServerId = uiState.testingMcpServerId ?: uiState.isSyncingMcpServerId,
+                healthByServerId = uiState.mcpHealthByServerId,
                 onClose = { showMcpHub = false },
                 onSaveServer = chatViewModel::saveMcpServer,
                 onDeleteServer = chatViewModel::deleteMcpServer,
-                onSyncTools = chatViewModel::syncMcpServerTools,
-                onToggleForActiveChat = chatViewModel::toggleMcpServerForActiveChat,
+                onTestAndSyncServer = chatViewModel::testMcpServerConnection,
+                onToggleGlobalEnabled = chatViewModel::toggleMcpServerGlobalEnabled,
+                onToggleToolEnabled = chatViewModel::toggleMcpToolEnabled,
+                onRevokeAlwaysAllow = chatViewModel::revokeAlwaysAllowedMcpTool,
+                onOpenImportExport = { showMcpImportExport = true },
+                onToggleChatMcpMaster = chatViewModel::toggleMcpToolsForActiveChat,
+            )
+        }
+
+        // Full-Screen Media Creations Studio Overlay
+        if (showMediaStudio) {
+            MediaCreationsStudioOverlay(
+                creations = uiState.mediaCreations,
+                restMediaConnectors = uiState.restMediaConnectors,
+                customLlmProviders = uiState.customLlmProviders,
+                allModels = uiState.allModels,
+                hasOpenRouterApiKey = uiState.preferences.hasApiKey,
+                activeGenJob = uiState.activeMediaGenJob,
+                savingMediaIds = uiState.savingMediaIds,
+                imageLoader = animatedImageLoader,
+                onClose = { showMediaStudio = false },
+                onImportLocalMedia = {
+                    mediaStudioImportLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                    )
+                },
+                onOpenConnectorsSettings = {
+                    showMediaStudio = false
+                    showVaultSheet = true
+                },
+                onGenerateMedia = chatViewModel::runMediaGenerationFromStudio,
+                onCancelGeneration = chatViewModel::cancelActiveMediaGeneration,
+                onToggleFavorite = chatViewModel::toggleMediaCreationFavorite,
+                onUpdateMetadata = chatViewModel::updateMediaCreationMetadata,
+                onDeleteCreation = chatViewModel::deleteMediaCreation,
+                onSaveToGallery = chatViewModel::saveMediaCreationToGallery,
+                onShareCreation = { creation ->
+                    chatViewModel.shareMediaCreation(creation) { shareUri, mimeType ->
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = mimeType
+                            putExtra(Intent.EXTRA_STREAM, shareUri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startShareIntent(Intent.createChooser(sendIntent, "Share ${creation.title}"))
+                    }
+                },
+                onOpenVisualEditor = { creation ->
+                    editingCreationForVisualEditor = creation
+                },
+                onRunAiEditViaProvider = chatViewModel::runAiEditViaProvider,
+                onHandoffToChat = { creation, animateToVideo ->
+                    chatViewModel.handoffCreationToChat(
+                        creation = creation,
+                        animateToVideo = animateToVideo,
+                        onDone = { showMediaStudio = false },
+                    )
+                },
+            )
+        }
+
+        // Native On-Device Quick Visual Image Editor Overlay
+        val creationToEdit = editingCreationForVisualEditor
+        if (creationToEdit != null) {
+            QuickVisualEditorOverlay(
+                creation = creationToEdit,
+                isSaving = uiState.isVisualEditSaving,
+                imageLoader = animatedImageLoader,
+                onClose = { editingCreationForVisualEditor = null },
+                onSaveEditedCopy = { target, transform, alsoSaveToGallery ->
+                    chatViewModel.applyVisualEditToCreation(
+                        creation = target,
+                        transform = transform,
+                        alsoSaveToGallery = alsoSaveToGallery,
+                        onComplete = { editingCreationForVisualEditor = null },
+                    )
+                },
             )
         }
 
@@ -777,6 +939,32 @@ fun ChatWorkspaceScreen(
             creditBalance = uiState.creditBalance,
             usageSnapshot = uiState.usageSnapshot,
             isLoadingCredits = uiState.isLoadingCredits,
+            vaultApiKeys = uiState.vaultApiKeys,
+            mcpServers = uiState.mcpServers,
+            syncingMcpServerId = uiState.isSyncingMcpServerId,
+            onSaveVaultApiKey = chatViewModel::saveVaultApiKey,
+            onDeleteVaultApiKey = chatViewModel::deleteVaultApiKey,
+            onSaveMcpServer = chatViewModel::saveMcpServer,
+            onToggleMcpServerGlobalEnabled = chatViewModel::toggleMcpServerGlobalEnabled,
+            onSyncMcpServer = chatViewModel::testMcpServerConnection,
+            onDeleteMcpServer = chatViewModel::deleteMcpServer,
+            onOpenMcpHub = { showMcpHub = true },
+            customLlmProviders = uiState.customLlmProviders,
+            onSaveCustomLlmProvider = chatViewModel::saveCustomLlmProvider,
+            onToggleCustomLlmProviderEnabled = chatViewModel::toggleCustomLlmProviderEnabled,
+            onSyncCustomLlmProviderModels = chatViewModel::syncCustomLlmProviderModels,
+            onAddManualModelToProvider = chatViewModel::addManualModelToCustomProvider,
+            onDeleteCustomLlmProvider = chatViewModel::deleteCustomLlmProvider,
+            restMediaConnectors = uiState.restMediaConnectors,
+            onSaveRestMediaConnector = chatViewModel::saveRestMediaConnector,
+            onToggleRestMediaConnectorEnabled = chatViewModel::toggleRestMediaConnectorEnabled,
+            onToggleRestMediaExposeInChat = chatViewModel::toggleRestMediaExposeAsChatTool,
+            onRevokeRestConnectorAlwaysAllow = chatViewModel::revokeRestConnectorAlwaysAllow,
+            onDeleteRestMediaConnector = chatViewModel::deleteRestMediaConnector,
+            onOpenMediaStudio = {
+                showVaultSheet = false
+                showMediaStudio = true
+            },
             onRefreshCredits = { chatViewModel.refreshCreditBalance(silent = false) },
             onOpenUsageStudio = {
                 showUsageStudio = true
@@ -895,6 +1083,52 @@ fun ChatWorkspaceScreen(
             },
         )
     }
+
+    // Async Cost / Media Confirmation Gate for Remote MCP & REST Media Tool Calls
+    val pendingMcp = uiState.pendingMcpConfirmation
+    if (pendingMcp != null) {
+        McpCostConfirmationDialog(
+            pending = pendingMcp,
+            onConfirm = chatViewModel::confirmPendingMcpTool,
+            onCancel = chatViewModel::cancelPendingMcpTool,
+        )
+    }
+
+    // Secret-Safe mcp.json Import & Export Dialog
+    if (showMcpImportExport) {
+        val exportedJson = remember(uiState.mcpServers) { chatViewModel.exportMcpServersJson() }
+        McpJsonImportExportDialog(
+            exportedJson = exportedJson,
+            onDismiss = { showMcpImportExport = false },
+            onCopyExport = { json ->
+                clipboard.setText(AnnotatedString(json))
+                chatViewModel.showSnackbar("Redacted mcp.json copied to clipboard")
+            },
+            onSaveExportSaf = { json ->
+                pendingSafExportContent = json
+                showMcpImportExport = false
+                createDocumentLauncher.launch("mcp.json" to "application/json")
+            },
+            onPickImportFileSaf = {
+                mcpImportSafLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+            },
+            onImportRawJson = chatViewModel::importMcpServersJson,
+        )
+    }
+
+    // MCP Slash Prompt Arguments Dialog
+    val promptArgsPair = pendingMcpPromptArgs
+    if (promptArgsPair != null) {
+        McpPromptArgumentsDialog(
+            server = promptArgsPair.first,
+            prompt = promptArgsPair.second,
+            onDismiss = { pendingMcpPromptArgs = null },
+            onSubmit = { args ->
+                chatViewModel.resolveMcpSlashPrompt(promptArgsPair.first, promptArgsPair.second, args)
+                pendingMcpPromptArgs = null
+            },
+        )
+    }
 }
 
 @Composable
@@ -905,6 +1139,7 @@ private fun ChatTopHeaderBar(
     onOpenModelPicker: () -> Unit,
     onOpenPersonaStudio: () -> Unit,
     onOpenMcpHub: () -> Unit,
+    onToggleMcpTools: () -> Unit,
     onToggleWebSearch: () -> Unit,
     onCompressContext: () -> Unit,
     onOpenVaultSettings: () -> Unit,
@@ -1045,51 +1280,111 @@ private fun ChatTopHeaderBar(
                         )
                     }
 
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (webEnabled) {
-                            LiveWebActiveColor.copy(alpha = 0.14f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerLow
-                        },
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (webEnabled) {
-                                LiveWebActiveColor.copy(alpha = 0.35f)
-                            } else {
-                                MaterialTheme.colorScheme.outlineVariant
-                            },
-                        ),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable(onClick = onToggleWebSearch)
-                            .testTag("live_web_toggle_pill"),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        val mcpActive = uiState.isMcpToolsActiveForChat
+                        val enabledMcpCount = uiState.globallyEnabledToolSourceCount
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (mcpActive) {
+                                MaterialTheme.colorScheme.tertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLow
+                            },
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (mcpActive) {
+                                    MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onToggleMcpTools)
+                                .testTag("per_chat_mcp_toggle_pill"),
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Language,
-                                contentDescription = "Toggle live web search",
-                                tint = if (webEnabled) LiveWebActiveColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(13.dp),
-                            )
-                            Text(
-                                text = webLabel,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (webEnabled) LiveWebActiveColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                                ),
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Extension,
+                                    contentDescription = "Toggle MCP tools for this chat",
+                                    tint = if (mcpActive) {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = if (mcpActive) {
+                                        if (enabledMcpCount > 0) "MCP: ON ($enabledMcpCount)" else "MCP: ON"
+                                    } else {
+                                        "MCP: Off"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (mcpActive) {
+                                            MaterialTheme.colorScheme.onTertiaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    ),
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (webEnabled) {
+                                LiveWebActiveColor.copy(alpha = 0.14f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLow
+                            },
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (webEnabled) {
+                                    LiveWebActiveColor.copy(alpha = 0.35f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onToggleWebSearch)
+                                .testTag("live_web_toggle_pill"),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Language,
+                                    contentDescription = "Toggle live web search",
+                                    tint = if (webEnabled) LiveWebActiveColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = webLabel,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (webEnabled) LiveWebActiveColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
 
             // Active Persona, Shared Lorebooks & MCP Tools Badges (when configured on current chat)
             val activePersona = uiState.activePersona
-            val activeMcpCount = uiState.activeConversation?.enabledMcpServerIds?.size ?: 0
+            val activeMcpCount = if (uiState.isMcpToolsActiveForChat) uiState.globallyEnabledToolSourceCount else 0
             val activeLoreCount = uiState.activeConversation?.enabledLorebookIds?.size ?: 0
             if (activePersona != null || activeMcpCount > 0 || activeLoreCount > 0) {
                 Row(
@@ -1235,6 +1530,7 @@ private fun ChatTimelineContent(
     onOpenModelCompare: () -> Unit,
     onOpenPersonaStudio: () -> Unit,
     onOpenMcpHub: () -> Unit,
+    onOpenMediaStudio: () -> Unit,
     onOpenAppearanceStudio: () -> Unit,
     onOpenWebSampler: () -> Unit,
     onClearContextSummary: () -> Unit,
@@ -1252,6 +1548,8 @@ private fun ChatTimelineContent(
     onRegenerate: (ChatMessage) -> Unit,
     onEdit: (ChatMessage) -> Unit,
     onDelete: (ChatMessage) -> Unit,
+    onSaveMediaAsset: (InlineMediaAsset) -> Unit,
+    onRetryTool: (ChatMessage) -> Unit,
 ) {
     val listState = rememberLazyListState()
     val modelById = remember(uiState.allModels) { uiState.allModels.associateBy { it.id } }
@@ -1296,6 +1594,7 @@ private fun ChatTimelineContent(
             onOpenModelCompare = onOpenModelCompare,
             onOpenPersonaStudio = onOpenPersonaStudio,
             onOpenMcpHub = onOpenMcpHub,
+            onOpenMediaStudio = onOpenMediaStudio,
             onOpenAppearanceStudio = onOpenAppearanceStudio,
             onOpenWebSampler = onOpenWebSampler,
             onQuickPrompt = onQuickPrompt,
@@ -1359,6 +1658,9 @@ private fun ChatTimelineContent(
                         onRegenerate = { onRegenerate(item.message) },
                         onEdit = { onEdit(item.message) },
                         onDelete = { onDelete(item.message) },
+                        savingMediaIds = uiState.savingMediaIds,
+                        onSaveMediaAsset = onSaveMediaAsset,
+                        onRetryTool = onRetryTool,
                     )
                 }
             }
@@ -1395,6 +1697,7 @@ private fun EmptyChatCanvas(
     onOpenModelCompare: () -> Unit,
     onOpenPersonaStudio: () -> Unit,
     onOpenMcpHub: () -> Unit,
+    onOpenMediaStudio: () -> Unit,
     onOpenAppearanceStudio: () -> Unit,
     onOpenWebSampler: () -> Unit,
     onQuickPrompt: (String) -> Unit,
@@ -1626,6 +1929,35 @@ private fun EmptyChatCanvas(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+
+            OutlinedButton(
+                onClick = onOpenMediaStudio,
+                colors = pillColors,
+                border = pillBorder,
+                contentPadding = pillPadding,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("empty_media_studio_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.PermMedia,
+                    contentDescription = null,
+                    tint = goldAccent,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (uiState.mediaCreations.isNotEmpty()) {
+                        "Media Creations Studio (${uiState.mediaCreations.size})"
+                    } else {
+                        "Media Creations Studio"
+                    },
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
 
             Spacer(modifier = Modifier.height(4.dp))

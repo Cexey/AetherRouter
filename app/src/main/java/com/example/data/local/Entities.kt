@@ -23,6 +23,8 @@ data class ConversationEntity(
     @PrimaryKey val id: String,
     val folderId: String? = null,
     val personaId: String? = null,
+    val providerId: String = "openrouter",
+    val mcpToolsEnabled: Boolean = false,
     val enabledMcpServerIdsJson: String = "",
     val fallbackModelIdsJson: String = "",
     val enabledLorebookIdsJson: String = "",
@@ -68,12 +70,14 @@ data class MessageEntity(
     val thinkingDurationMs: Long = 0L,
     val citationsJson: String = "", // Encrypted JSON array of UrlCitation
     val attachmentsJson: String = "", // Encrypted attachments metadata (Phase 2)
+    val mediaAssetsJson: String = "", // Encrypted inline image/video URLs & metadata
     val reactionsJson: String = "", // Emoji reactions (Phase 2)
     val modelUsed: String = "",
     val promptTokens: Int = 0,
     val completionTokens: Int = 0,
     val toolCallsJson: String = "", // Encrypted tool calls payload
     val toolCallId: String = "",
+    val toolMetaJson: String = "", // Encrypted structured ToolExecutionMeta
     val swipesJson: String = "", // Encrypted JSON array of MessageSwipe variants
     val activeSwipeIndex: Int = 0,
     val createdAt: Long = System.currentTimeMillis(),
@@ -128,9 +132,25 @@ data class McpServerEntity(
     val endpointUrl: String, // Encrypted via CryptoManager
     val authHeaderName: String = "Authorization",
     val authHeaderValue: String = "", // Encrypted via CryptoManager
+    val vaultKeyId: String? = null, // Optional linked VaultApiKeyEntity.id
     val isEnabled: Boolean = true,
     val toolsJson: String = "", // JSON array of discovered McpToolDef
+    val disabledToolsJson: String = "", // JSON array of disabled tool names
+    val alwaysAllowedToolsJson: String = "", // JSON array of permanently trusted tool names
+    val promptsJson: String = "", // JSON array of discovered McpPromptDef
+    val lastLatencyMs: Long = 0L,
     val lastSyncedAt: Long = 0L,
+)
+
+@Entity(tableName = "vault_api_keys")
+data class VaultApiKeyEntity(
+    @PrimaryKey val id: String,
+    val label: String, // Encrypted via CryptoManager
+    val providerHint: String = "", // Encrypted via CryptoManager
+    val secretValue: String, // Encrypted via CryptoManager
+    val headerName: String = "Authorization",
+    val useBearerPrefix: Boolean = true,
+    val updatedAt: Long = System.currentTimeMillis(),
 )
 
 @Entity(tableName = "global_lorebooks")
@@ -160,5 +180,67 @@ data class SlashPromptTemplateEntity(
     val command: String,
     val title: String,
     val promptBody: String, // Encrypted via CryptoManager
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(tableName = "custom_llm_providers")
+data class CustomLlmProviderEntity(
+    @PrimaryKey val id: String,
+    val name: String, // Encrypted via CryptoManager
+    val baseUrl: String, // Encrypted via CryptoManager
+    val vaultKeyId: String? = null,
+    val directApiKey: String = "", // Encrypted via CryptoManager
+    val isEnabled: Boolean = true,
+    val modelsJson: String = "", // JSON array of provider models
+    val lastSyncedAt: Long = 0L,
+)
+
+@Entity(tableName = "rest_media_connectors")
+data class RestMediaConnectorEntity(
+    @PrimaryKey val id: String,
+    val name: String, // Encrypted via CryptoManager
+    val mediaKind: String = "IMAGE",
+    val submitUrl: String, // Encrypted via CryptoManager
+    val authHeaderName: String = "Authorization",
+    val authHeaderValue: String = "", // Encrypted via CryptoManager
+    val vaultKeyId: String? = null,
+    val requestBodyTemplate: String = "", // Encrypted via CryptoManager
+    val defaultModel: String = "",
+    val asyncPollingEnabled: Boolean = true,
+    val pollUrlTemplate: String = "", // Encrypted via CryptoManager
+    val pollUrlJsonPath: String = "urls.get",
+    val jobIdJsonPath: String = "id",
+    val statusJsonPath: String = "status",
+    val doneStatusValues: String = "succeeded,completed,done,ready,success",
+    val failedStatusValues: String = "failed,error,canceled,cancelled,expired",
+    val outputMediaJsonPath: String = "",
+    val pollIntervalMs: Long = 2500L,
+    val maxPollTimeoutMs: Long = 180_000L,
+    val isEnabled: Boolean = true,
+    val exposeAsChatTool: Boolean = true,
+    val alwaysAllowInChat: Boolean = false,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "media_creations",
+    indices = [Index(value = ["createdAt"]), Index(value = ["kind"])],
+)
+data class MediaCreationEntity(
+    @PrimaryKey val id: String,
+    val kind: String = "IMAGE",
+    val title: String, // Encrypted via CryptoManager
+    val prompt: String = "", // Encrypted via CryptoManager
+    val notes: String = "", // Encrypted via CryptoManager
+    val collectionTag: String = "Uncategorized", // Encrypted via CryptoManager
+    val isFavorite: Boolean = false,
+    val localFilePath: String = "",
+    val remoteUrl: String = "", // Encrypted via CryptoManager
+    val mimeType: String = "",
+    val sourceLabel: String = "", // Encrypted via CryptoManager
+    val sourceConversationId: String? = null,
+    val width: Int = 0,
+    val height: Int = 0,
+    val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
 )

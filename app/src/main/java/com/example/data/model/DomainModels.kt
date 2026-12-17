@@ -183,6 +183,72 @@ data class MessageSwipe(
     val createdAt: Long = System.currentTimeMillis(),
 )
 
+enum class MediaAssetKind {
+    IMAGE,
+    VIDEO;
+
+    companion object {
+        fun fromString(raw: String?): MediaAssetKind =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: IMAGE
+    }
+}
+
+data class InlineMediaAsset(
+    val id: String,
+    val url: String,
+    val kind: MediaAssetKind,
+    val mimeType: String = "",
+    val title: String = "",
+    val sourceToolName: String = "",
+    val localFilePath: String = "",
+)
+
+data class VaultApiKey(
+    val id: String,
+    val label: String,
+    val providerHint: String = "",
+    val secretValue: String,
+    val headerName: String = "Authorization",
+    val useBearerPrefix: Boolean = true,
+    val updatedAt: Long = System.currentTimeMillis(),
+) {
+    fun maskedPreview(): String {
+        val raw = secretValue.trim()
+        if (raw.length <= 8) return "••••••••"
+        return "${raw.take(4)}••••${raw.takeLast(4)}"
+    }
+
+    fun formattedHeaderValue(): String {
+        val raw = secretValue.trim()
+        if (raw.isEmpty()) return ""
+        return if (useBearerPrefix && headerName.equals("Authorization", ignoreCase = true) && !raw.startsWith("Bearer ", ignoreCase = true)) {
+            "Bearer $raw"
+        } else {
+            raw
+        }
+    }
+}
+
+data class PendingMcpToolConfirmation(
+    val callId: String,
+    val serverId: String = "",
+    val serverName: String,
+    val toolName: String,
+    val sourceKind: String = "mcp", // "mcp" | "rest_media"
+    val argumentsSummary: String,
+    val rawArgumentsJson: String,
+    val estimatedCostHint: String? = null,
+    val reason: String = "Media generation or billable external tool action",
+)
+
+data class ActiveMcpToolExecution(
+    val callId: String,
+    val serverName: String,
+    val toolName: String,
+    val startedAtMillis: Long = System.currentTimeMillis(),
+    val statusText: String = "Executing remote MCP tool…",
+)
+
 data class ChatMessage(
     val id: String,
     val conversationId: String,
@@ -197,12 +263,14 @@ data class ChatMessage(
     val thinkingDurationMs: Long = 0L,
     val citations: List<UrlCitation> = emptyList(),
     val attachments: List<ChatAttachment> = emptyList(),
+    val mediaAssets: List<InlineMediaAsset> = emptyList(),
     val reactions: Map<String, Int> = emptyMap(),
     val modelUsed: String = "",
     val promptTokens: Int = 0,
     val completionTokens: Int = 0,
     val toolCallsJson: String = "",
     val toolCallId: String = "",
+    val toolMeta: ToolExecutionMeta? = null,
     val swipes: List<MessageSwipe> = emptyList(),
     val activeSwipeIndex: Int = 0,
     val createdAt: Long = System.currentTimeMillis(),
@@ -212,6 +280,8 @@ data class Conversation(
     val id: String,
     val folderId: String? = null,
     val personaId: String? = null,
+    val providerId: String = "openrouter",
+    val mcpToolsEnabled: Boolean = false,
     val enabledMcpServerIds: List<String> = emptyList(),
     val fallbackModelIds: List<String> = emptyList(),
     val enabledLorebookIds: List<String> = emptyList(),
@@ -266,6 +336,7 @@ data class McpToolDef(
     val name: String,
     val description: String = "",
     val inputSchemaJson: String = """{"type":"object","properties":{}}""",
+    val annotationsJson: String = "",
 )
 
 data class McpServerConfig(
@@ -274,10 +345,41 @@ data class McpServerConfig(
     val endpointUrl: String,
     val authHeaderName: String = "Authorization",
     val authHeaderValue: String = "",
+    val vaultKeyId: String? = null,
     val isEnabled: Boolean = true,
     val tools: List<McpToolDef> = emptyList(),
+    val disabledToolNames: Set<String> = emptySet(),
+    val alwaysAllowedToolNames: Set<String> = emptySet(),
+    val prompts: List<McpPromptDef> = emptyList(),
+    val lastLatencyMs: Long = 0L,
     val lastSyncedAt: Long = 0L,
-)
+) {
+    fun enabledTools(): List<McpToolDef> = tools.filter { it.name !in disabledToolNames }
+
+    fun resolveAuthHeader(vaultKeys: List<VaultApiKey>): Pair<String, String>? {
+        val linked = vaultKeyId?.let { id -> vaultKeys.firstOrNull { it.id == id } }
+        if (linked != null && linked.secretValue.isNotBlank()) {
+            val hName = linked.headerName.ifBlank { "Authorization" }.trim()
+            val hVal = linked.formattedHeaderValue()
+            if (hVal.isNotBlank()) return hName to hVal
+        }
+        val rawVal = authHeaderValue.trim()
+        if (rawVal.isEmpty()) return null
+        val hName = authHeaderName.ifBlank { "Authorization" }.trim()
+        val formattedVal = if (
+            hName.equals("Authorization", ignoreCase = true) &&
+            !rawVal.startsWith("Bearer ", ignoreCase = true) &&
+            !rawVal.startsWith("Basic ", ignoreCase = true) &&
+            !rawVal.startsWith("Token ", ignoreCase = true) &&
+            !rawVal.contains(' ')
+        ) {
+            "Bearer $rawVal"
+        } else {
+            rawVal
+        }
+        return hName to formattedVal
+    }
+}
 
 data class GlobalLorebook(
     val id: String,
@@ -327,6 +429,8 @@ data class ModelInfo(
     val id: String,
     val name: String,
     val company: String,
+    val providerId: String = "openrouter",
+    val providerName: String = "OpenRouter",
     val description: String = "",
     val createdEpochSeconds: Long = 0L,
     val contextLength: Int = 128_000,
@@ -336,6 +440,7 @@ data class ModelInfo(
     val supportsPdfFile: Boolean = false,
     val supportsReasoning: Boolean = false,
     val supportsTools: Boolean = true,
+    val supportsImageOutput: Boolean = false,
     val isFree: Boolean = false,
     val isFavorite: Boolean = false,
     val fetchedAt: Long = 0L,

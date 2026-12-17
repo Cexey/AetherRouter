@@ -40,6 +40,7 @@ data class OpenRouterPricingDto(
 data class OpenRouterArchitectureDto(
     @Json(name = "modality") val modality: String? = null,
     @Json(name = "input_modalities") val inputModalities: List<String>? = null,
+    @Json(name = "output_modalities") val outputModalities: List<String>? = null,
 )
 
 @JsonClass(generateAdapter = true)
@@ -147,9 +148,15 @@ object OpenRouterNetworkFactory {
         val isFree = dto.id.endsWith(":free") || (promptPerToken <= 0.0 && completionPerToken <= 0.0)
 
         val inputMods = dto.architecture?.inputModalities.orEmpty().map { it.lowercase(Locale.US) }
+        val outputMods = dto.architecture?.outputModalities.orEmpty().map { it.lowercase(Locale.US) }
         val modalityStr = dto.architecture?.modality.orEmpty().lowercase(Locale.US)
-        val supportsVision = inputMods.contains("image") || modalityStr.contains("image")
+        val supportsVision = inputMods.contains("image") || modalityStr.substringBefore("->", modalityStr).contains("image")
         val supportsPdf = inputMods.contains("file") || supportsVision
+        val supportsImageOutput = outputMods.contains("image") ||
+            modalityStr.substringAfter("->", "").contains("image") ||
+            dto.id.lowercase(Locale.US).let { id ->
+                id.contains("image") || id.contains("flux") || id.contains("dall-e") || id.contains("imagen")
+            }
 
         val params = dto.supportedParameters.orEmpty().map { it.lowercase(Locale.US) }
         val lowerId = dto.id.lowercase(Locale.US)
@@ -172,6 +179,8 @@ object OpenRouterNetworkFactory {
             id = dto.id,
             name = dto.name?.takeIf { it.isNotBlank() } ?: dto.id.substringAfter('/'),
             company = normalizeCompany(dto.id),
+            providerId = "openrouter",
+            providerName = "OpenRouter",
             description = dto.description.orEmpty(),
             createdEpochSeconds = dto.created ?: 0L,
             contextLength = dto.contextLength ?: 128_000,
@@ -181,6 +190,7 @@ object OpenRouterNetworkFactory {
             supportsPdfFile = supportsPdf,
             supportsReasoning = supportsReasoning,
             supportsTools = supportsTools,
+            supportsImageOutput = supportsImageOutput,
             isFree = isFree,
             isFavorite = dto.id in favoriteIds,
             fetchedAt = nowMillis,

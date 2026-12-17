@@ -161,6 +161,21 @@ interface McpServerDao {
 }
 
 @Dao
+interface VaultApiKeyDao {
+    @Query("SELECT * FROM vault_api_keys ORDER BY updatedAt DESC, id ASC")
+    fun observeAllKeys(): Flow<List<VaultApiKeyEntity>>
+
+    @Query("SELECT * FROM vault_api_keys ORDER BY updatedAt DESC, id ASC")
+    suspend fun getAllKeysOnce(): List<VaultApiKeyEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertKey(key: VaultApiKeyEntity)
+
+    @Query("DELETE FROM vault_api_keys WHERE id = :id")
+    suspend fun deleteKeyById(id: String)
+}
+
+@Dao
 interface GlobalLorebookDao {
     @Query("SELECT * FROM global_lorebooks ORDER BY updatedAt DESC")
     fun observeAllLorebooks(): Flow<List<GlobalLorebookEntity>>
@@ -209,4 +224,52 @@ interface SlashPromptTemplateDao {
 
     @Query("DELETE FROM slash_prompt_templates WHERE id = :id")
     suspend fun deleteTemplateById(id: String)
+}
+
+@Dao
+interface CustomLlmProviderDao {
+    @Query("SELECT * FROM custom_llm_providers ORDER BY lastSyncedAt DESC, id ASC")
+    fun observeAllProviders(): Flow<List<CustomLlmProviderEntity>>
+
+    @Query("SELECT * FROM custom_llm_providers")
+    suspend fun getAllProvidersOnce(): List<CustomLlmProviderEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertProvider(provider: CustomLlmProviderEntity)
+
+    @Query("DELETE FROM custom_llm_providers WHERE id = :id")
+    suspend fun deleteProviderById(id: String)
+}
+
+@Dao
+interface RestMediaConnectorDao {
+    @Query("SELECT * FROM rest_media_connectors ORDER BY updatedAt DESC, id ASC")
+    fun observeAllConnectors(): Flow<List<RestMediaConnectorEntity>>
+
+    @Query("SELECT * FROM rest_media_connectors ORDER BY updatedAt DESC, id ASC")
+    suspend fun getAllConnectorsOnce(): List<RestMediaConnectorEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertConnector(connector: RestMediaConnectorEntity)
+
+    @Query("DELETE FROM rest_media_connectors WHERE id = :id")
+    suspend fun deleteConnectorById(id: String)
+}
+
+@Dao
+interface MediaCreationDao {
+    @Query("SELECT * FROM media_creations ORDER BY createdAt DESC")
+    fun observeAllCreations(): Flow<List<MediaCreationEntity>>
+
+    @Query("SELECT * FROM media_creations ORDER BY createdAt DESC")
+    suspend fun getAllCreationsOnce(): List<MediaCreationEntity>
+
+    @Query("SELECT * FROM media_creations WHERE id = :id LIMIT 1")
+    suspend fun getCreationById(id: String): MediaCreationEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCreation(creation: MediaCreationEntity)
+
+    @Query("DELETE FROM media_creations WHERE id = :id")
+    suspend fun deleteCreationById(id: String)
 }

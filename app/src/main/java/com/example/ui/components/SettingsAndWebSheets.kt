@@ -72,14 +72,18 @@ import com.example.core.BiometricVaultHelper
 import com.example.data.model.AppPreferences
 import com.example.data.model.Conversation
 import com.example.data.model.CreatorProfile
+import com.example.data.model.CustomLlmProvider
 import com.example.data.model.ExportFormat
 import com.example.data.model.LinkOpenBehavior
+import com.example.data.model.McpServerConfig
 import com.example.data.model.ModelInfo
 import com.example.data.model.OpenRouterCreditBalance
 import com.example.data.model.OpenRouterUsageSnapshot
 import com.example.data.model.ReasoningEffort
+import com.example.data.model.RestMediaConnector
 import com.example.data.model.SamplerPreset
 import com.example.data.model.ThemeMode
+import com.example.data.model.VaultApiKey
 import com.example.data.model.WebSearchEngine
 import com.example.data.model.WebSearchMode
 import com.example.ui.theme.LiveWebActiveColor
@@ -93,6 +97,29 @@ fun VaultAndPreferencesSheet(
     creditBalance: OpenRouterCreditBalance? = null,
     usageSnapshot: OpenRouterUsageSnapshot? = null,
     isLoadingCredits: Boolean = false,
+    vaultApiKeys: List<VaultApiKey> = emptyList(),
+    mcpServers: List<McpServerConfig> = emptyList(),
+    syncingMcpServerId: String? = null,
+    onSaveVaultApiKey: (id: String?, label: String, providerHint: String, secretValue: String, headerName: String, useBearerPrefix: Boolean) -> Unit = { _, _, _, _, _, _ -> },
+    onDeleteVaultApiKey: (String) -> Unit = {},
+    onSaveMcpServer: (id: String?, name: String, url: String, headerName: String, headerValue: String, vaultKeyId: String?, isEnabled: Boolean) -> Unit = { _, _, _, _, _, _, _ -> },
+    onToggleMcpServerGlobalEnabled: (String) -> Unit = {},
+    onSyncMcpServer: (McpServerConfig) -> Unit = {},
+    onDeleteMcpServer: (String) -> Unit = {},
+    onOpenMcpHub: () -> Unit = {},
+    customLlmProviders: List<CustomLlmProvider> = emptyList(),
+    onSaveCustomLlmProvider: (id: String?, name: String, baseUrl: String, vaultKeyId: String?, directApiKey: String, isEnabled: Boolean) -> Unit = { _, _, _, _, _, _ -> },
+    onToggleCustomLlmProviderEnabled: (String) -> Unit = {},
+    onSyncCustomLlmProviderModels: (CustomLlmProvider) -> Unit = {},
+    onAddManualModelToProvider: (providerId: String, modelId: String, displayName: String, supportsImageOutput: Boolean) -> Unit = { _, _, _, _ -> },
+    onDeleteCustomLlmProvider: (String) -> Unit = {},
+    restMediaConnectors: List<RestMediaConnector> = emptyList(),
+    onSaveRestMediaConnector: (RestMediaConnector) -> Unit = {},
+    onToggleRestMediaConnectorEnabled: (String) -> Unit = {},
+    onToggleRestMediaExposeInChat: (String) -> Unit = {},
+    onRevokeRestConnectorAlwaysAllow: (String) -> Unit = {},
+    onDeleteRestMediaConnector: (String) -> Unit = {},
+    onOpenMediaStudio: () -> Unit = {},
     onRefreshCredits: () -> Unit = {},
     onOpenUsageStudio: () -> Unit = {},
     onSaveManagementApiKey: (String) -> Unit = {},
@@ -301,6 +328,54 @@ fun VaultAndPreferencesSheet(
                     }
                 }
             }
+
+            // Universal Multi-Provider Encrypted API Key Vault
+            UniversalProviderKeysCard(
+                vaultApiKeys = vaultApiKeys,
+                onSaveKey = onSaveVaultApiKey,
+                onDeleteKey = onDeleteVaultApiKey,
+            )
+
+            // Universal Streamable HTTP MCP Servers Manager
+            UniversalMcpServersSettingsCard(
+                servers = mcpServers,
+                vaultApiKeys = vaultApiKeys,
+                syncingServerId = syncingMcpServerId,
+                onSaveServer = onSaveMcpServer,
+                onToggleGlobalEnabled = onToggleMcpServerGlobalEnabled,
+                onSyncServer = onSyncMcpServer,
+                onDeleteServer = onDeleteMcpServer,
+                onOpenFullHub = {
+                    onDismiss()
+                    onOpenMcpHub()
+                },
+            )
+
+            // Universal Custom OpenAI-Compatible LLM & Image Providers
+            CustomLlmProvidersSettingsCard(
+                providers = customLlmProviders,
+                vaultApiKeys = vaultApiKeys,
+                onSaveProvider = onSaveCustomLlmProvider,
+                onToggleEnabled = onToggleCustomLlmProviderEnabled,
+                onSyncModels = onSyncCustomLlmProviderModels,
+                onAddManualModel = onAddManualModelToProvider,
+                onDeleteProvider = onDeleteCustomLlmProvider,
+            )
+
+            // Universal Async REST Media Connectors (Images & Videos)
+            RestMediaConnectorsSettingsCard(
+                connectors = restMediaConnectors,
+                vaultApiKeys = vaultApiKeys,
+                onSaveConnector = onSaveRestMediaConnector,
+                onToggleEnabled = onToggleRestMediaConnectorEnabled,
+                onToggleExposeInChat = onToggleRestMediaExposeInChat,
+                onRevokeAlwaysAllow = onRevokeRestConnectorAlwaysAllow,
+                onDeleteConnector = onDeleteRestMediaConnector,
+                onOpenMediaStudio = {
+                    onDismiss()
+                    onOpenMediaStudio()
+                },
+            )
 
             // Optional OpenRouter Management API Key (30-Day Activity Breakdown)
             Surface(

@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Build
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SortByAlpha
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -95,6 +97,8 @@ fun ModelPickerOverlay(
     onSaveScrollPosition: (Int, Int) -> Unit,
     onToggleModelFavorite: (String, Boolean) -> Unit,
     onRefreshCatalog: () -> Unit,
+    onSelectProviderTab: (String) -> Unit = {},
+    onAddManualModel: (providerId: String, modelId: String, displayName: String, supportsImageOutput: Boolean) -> Unit = { _, _, _, _ -> },
 ) {
     BackHandler { onClose() }
 
@@ -109,6 +113,10 @@ fun ModelPickerOverlay(
 
     // Local draft tracks immediate typing with zero cursor jump while syncing to DataStore memory
     var localSearch by remember(memory.searchQuery) { mutableStateOf(memory.searchQuery) }
+    var showManualModelDialog by remember { mutableStateOf(false) }
+    val activeCustomProvider = remember(uiState.selectedProviderId, uiState.customProviders) {
+        uiState.customProviders.firstOrNull { it.id == uiState.selectedProviderId }
+    }
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -141,7 +149,7 @@ fun ModelPickerOverlay(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "OpenRouter Models",
+                                text = "Models & Providers",
                                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                             )
                             Text(
@@ -165,7 +173,38 @@ fun ModelPickerOverlay(
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Refresh,
-                                    contentDescription = "Sync live OpenRouter models",
+                                    contentDescription = "Sync live models",
+                                )
+                            }
+                        }
+                    }
+
+                    // Horizontal Provider Filter Tabs (All, OpenRouter, Custom Providers)
+                    if (uiState.providerTabs.size > 1) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            uiState.providerTabs.forEach { tab ->
+                                val selected = uiState.selectedProviderId == tab.id
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onSelectProviderTab(tab.id) },
+                                    colors = aetherFilterChipColors(),
+                                    border = aetherFilterChipBorder(selected = selected),
+                                    label = { Text("${tab.label} (${tab.modelCount})") },
+                                    modifier = Modifier.testTag("provider_tab_${tab.id}"),
+                                )
+                            }
+                            if (activeCustomProvider != null) {
+                                AssistChip(
+                                    onClick = { showManualModelDialog = true },
+                                    leadingIcon = { Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                    label = { Text("Add Model ID") },
+                                    modifier = Modifier.testTag("provider_add_manual_model_chip"),
                                 )
                             }
                         }
@@ -413,6 +452,17 @@ fun ModelPickerOverlay(
             }
         }
     }
+
+    if (showManualModelDialog && activeCustomProvider != null) {
+        ManualModelAddDialog(
+            providerName = activeCustomProvider.name,
+            onDismiss = { showManualModelDialog = false },
+            onAdd = { modelId, displayName, isImg ->
+                onAddManualModel(activeCustomProvider.id, modelId, displayName, isImg)
+                showManualModelDialog = false
+            },
+        )
+    }
 }
 
 @Composable
@@ -655,6 +705,18 @@ private fun HighVisibilityModelCard(
                     text = model.formattedPricing(),
                     highlight = model.isFree,
                 )
+                if (model.providerId != "openrouter") {
+                    CapabilityBadge(text = model.providerName, accentColor = MaterialTheme.colorScheme.tertiary)
+                }
+                if (model.supportsImageOutput) {
+                    CapabilityBadge(text = "Image Gen", accentColor = MaterialTheme.colorScheme.tertiary)
+                }
+                if (model.providerId != "openrouter") {
+                    CapabilityBadge(text = model.providerName, accentColor = MaterialTheme.colorScheme.tertiary)
+                }
+                if (model.supportsImageOutput) {
+                    CapabilityBadge(text = "Image Gen", accentColor = MaterialTheme.colorScheme.tertiary)
+                }
                 if (model.supportsReasoning) {
                     CapabilityBadge(text = "Reasoning", accentColor = ReasoningAccentColor)
                 }

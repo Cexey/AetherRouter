@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.PermMedia
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
@@ -96,6 +97,8 @@ fun ChatDrawerBody(
     isLoadingUsage: Boolean = false,
     onOpenUsageStudio: () -> Unit = {},
     onOpenGitHubStudio: () -> Unit = {},
+    onOpenMediaStudio: () -> Unit = {},
+    mediaCreationsCount: Int = 0,
     use24HourClock: Boolean = false,
     nowEpochMillis: Long = System.currentTimeMillis(),
     modifier: Modifier = Modifier,
@@ -627,29 +630,58 @@ fun ChatDrawerBody(
                     )
                 }
             }
-            OutlinedButton(
-                onClick = onOpenGitHubStudio,
-                colors = pillColors,
-                border = pillBorder,
-                contentPadding = drawerPillPadding,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 44.dp)
-                    .testTag("drawer_github_studio_button"),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Code,
-                    contentDescription = null,
-                    tint = cobaltAccent,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "GitHub Repo Studio",
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                OutlinedButton(
+                    onClick = onOpenMediaStudio,
+                    colors = pillColors,
+                    border = pillBorder,
+                    contentPadding = drawerPillPadding,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
+                        .testTag("drawer_media_studio_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.PermMedia,
+                        contentDescription = null,
+                        tint = goldAccent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (mediaCreationsCount > 0) "Media ($mediaCreationsCount)" else "Media Studio",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenGitHubStudio,
+                    colors = pillColors,
+                    border = pillBorder,
+                    contentPadding = drawerPillPadding,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
+                        .testTag("drawer_github_studio_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Code,
+                        contentDescription = null,
+                        tint = cobaltAccent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "GitHub",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

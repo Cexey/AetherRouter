@@ -29,11 +29,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CallSplit
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Language
@@ -51,6 +53,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -63,6 +66,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -70,6 +74,7 @@ import coil.ImageLoader
 import com.example.core.ContextCostMetrics
 import com.example.core.LiveClockProvider
 import com.example.data.model.ChatMessage
+import com.example.data.model.InlineMediaAsset
 import com.example.data.model.UrlCitation
 import com.example.ui.theme.LiveWebActiveColor
 import com.example.ui.theme.LocalAetherStyle
@@ -137,6 +142,9 @@ fun ChatMessageItem(
     onRegenerate: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    savingMediaIds: Set<String> = emptySet(),
+    onSaveMediaAsset: (InlineMediaAsset) -> Unit = {},
+    onRetryTool: (ChatMessage) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val isUser = message.role == "user"
@@ -149,7 +157,15 @@ fun ChatMessageItem(
     var showReactionPicker by remember { mutableStateOf(false) }
 
     if (isTool) {
-        ToolResultChipCard(content = message.content, modifier = modifier)
+        ToolResultChipCard(
+            message = message,
+            imageLoader = imageLoader,
+            savingMediaIds = savingMediaIds,
+            onSaveMediaAsset = onSaveMediaAsset,
+            onLinkClick = onLinkClick,
+            onRetryTool = { onRetryTool(message) },
+            modifier = modifier,
+        )
         return
     }
 
@@ -393,6 +409,17 @@ fun ChatMessageItem(
                         onRunLivePreview = onRunLivePreview,
                         onPushCodeToGitHub = onPushCodeToGitHub,
                     )
+
+                    if (message.mediaAssets.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        InlineMediaAssetsGallery(
+                            assets = message.mediaAssets,
+                            imageLoader = imageLoader,
+                            savingMediaIds = savingMediaIds,
+                            onSaveAsset = onSaveMediaAsset,
+                            onOpenLink = onLinkClick,
+                        )
+                    }
 
                     if (message.citations.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(12.dp))
@@ -932,61 +959,199 @@ private fun ActiveToolExecutionCard(
 
 @Composable
 private fun ToolResultChipCard(
-    content: String,
+    message: ChatMessage,
+    imageLoader: ImageLoader,
+    savingMediaIds: Set<String>,
+    onSaveMediaAsset: (InlineMediaAsset) -> Unit,
+    onLinkClick: (String) -> Unit,
+    onRetryTool: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    val (headerTitle, bodyText) = remember(content) {
+    val meta = message.toolMeta
+    val content = message.content
+    var expanded by rememberSaveable(message.id) { mutableStateOf(false) }
+    val (headerTitle, bodyText) = remember(content, meta) {
         val firstLine = content.lineSequence().firstOrNull().orEmpty()
         if (firstLine.startsWith("[Tool:") && firstLine.endsWith("]")) {
             val label = firstLine.removePrefix("[Tool:").removeSuffix("]").trim()
             val rest = content.substringAfter('\n', "").trim()
             label to rest
+        } else if (meta != null) {
+            "${meta.serverName} • ${meta.toolName}" to content
         } else {
-            "Live Web Tool Output" to content
+            "Tool Output" to content
         }
     }
+    val isError = meta?.isError ?: (
+        bodyText.startsWith("Error", ignoreCase = true) ||
+            bodyText.startsWith("MCP tool error", ignoreCase = true) ||
+            bodyText.contains("cancelled by user", ignoreCase = true)
+        )
     val isWebTool = headerTitle.contains("web", ignoreCase = true) || headerTitle.contains("fetch", ignoreCase = true)
+    val durationLabel = meta?.durationMs?.takeIf { it > 0L }?.let { ms ->
+        if (ms >= 1000L) String.format("%.1fs", ms / 1000.0) else "${ms}ms"
+    }
+    val formattedArgs = remember(meta?.argumentsJson) {
+        val raw = meta?.argumentsJson.orEmpty().trim()
+        if (raw.isBlank() || raw == "{}") ""
+        else runCatching { org.json.JSONObject(raw).toString(2) }.getOrDefault(raw)
+    }
+
+    val accentColor = when {
+        isError -> MaterialTheme.colorScheme.error
+        isWebTool -> LiveWebActiveColor
+        else -> MaterialTheme.colorScheme.secondary
+    }
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+        shape = RoundedCornerShape(14.dp),
+        color = if (isError) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.28f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f)
+        },
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isError) MaterialTheme.colorScheme.error.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant,
+        ),
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(14.dp))
             .clickable { expanded = !expanded }
             .testTag("tool_result_card"),
     ) {
         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Icon(
-                    imageVector = if (isWebTool) Icons.Outlined.Language else Icons.Outlined.Build,
-                    contentDescription = "Tool execution output",
-                    tint = if (isWebTool) LiveWebActiveColor else MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.size(15.dp),
+                    imageVector = when {
+                        isError -> Icons.Outlined.ErrorOutline
+                        isWebTool -> Icons.Outlined.Language
+                        else -> Icons.Outlined.CheckCircle
+                    },
+                    contentDescription = if (isError) "Tool call failed" else "Tool call succeeded",
+                    tint = accentColor,
+                    modifier = Modifier.size(16.dp),
                 )
-                Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = headerTitle,
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    text = meta?.toolName?.ifBlank { headerTitle } ?: headerTitle,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (meta != null && meta.serverName.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    ) {
+                        Text(
+                            text = meta.serverName,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+                if (!durationLabel.isNullOrBlank()) {
+                    Text(
+                        text = durationLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        ),
+                    )
+                }
                 Icon(
                     imageVector = if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
-                    contentDescription = "Toggle tool output",
+                    contentDescription = "Toggle tool details",
                     modifier = Modifier.size(18.dp),
                 )
             }
-            if (expanded) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = bodyText.take(1500),
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    ),
-                )
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(top = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    if (formattedArgs.isNotBlank()) {
+                        Text(
+                            text = "Arguments",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = formattedArgs.take(1200),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                ),
+                                modifier = Modifier.padding(8.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Output",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = accentColor,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
+                    Text(
+                        text = bodyText.take(2000),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        ),
+                    )
+                    if (message.mediaAssets.isNotEmpty()) {
+                        InlineMediaAssetsGallery(
+                            assets = message.mediaAssets,
+                            imageLoader = imageLoader,
+                            savingMediaIds = savingMediaIds,
+                            onSaveAsset = onSaveMediaAsset,
+                            onOpenLink = onLinkClick,
+                        )
+                    }
+                    if (isError && meta != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            OutlinedButton(
+                                onClick = onRetryTool,
+                                colors = aetherSlateButtonColors(),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                                modifier = Modifier.testTag("tool_retry_button_${message.id}"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Refresh,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Retry Tool", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

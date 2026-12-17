@@ -1,11 +1,14 @@
 package com.example.network
 
+import com.example.core.InlineMediaManager
 import com.example.core.LiveClockProvider
 import com.example.core.LiveClockSnapshot
 import com.example.data.model.AttachmentKind
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
+import com.example.data.model.InlineMediaAsset
 import com.example.data.model.McpToolDef
+import com.example.data.model.MediaAssetKind
 import com.example.data.model.ReasoningEffort
 import com.example.data.model.UrlCitation
 import com.example.data.model.WebSearchEngine
@@ -32,11 +35,19 @@ data class ToolCallPayload(
     val argumentsJson: String,
 )
 
+data class LlmEndpointTarget(
+    val completionsUrl: String,
+    val apiKey: String,
+    val isOpenRouter: Boolean = true,
+    val providerName: String = "OpenRouter",
+)
+
 sealed interface OpenRouterStreamEvent {
     data class ContentDelta(val text: String) : OpenRouterStreamEvent
     data class ReasoningDelta(val text: String) : OpenRouterStreamEvent
     data class ReasoningDetailsUpdated(val rawJsonArray: String, val hasEncryptedSignature: Boolean) : OpenRouterStreamEvent
     data class CitationsUpdated(val citations: List<UrlCitation>) : OpenRouterStreamEvent
+    data class ImagesReceived(val assets: List<InlineMediaAsset>) : OpenRouterStreamEvent
     data class ToolCallsRequested(val calls: List<ToolCallPayload>, val rawToolCallsJson: String) : OpenRouterStreamEvent
     data class UsageUpdated(val promptTokens: Int, val completionTokens: Int) : OpenRouterStreamEvent
     data class Completed(
@@ -44,6 +55,7 @@ sealed interface OpenRouterStreamEvent {
         val fullReasoning: String,
         val reasoningDetailsJson: String,
         val citations: List<UrlCitation>,
+        val generatedImages: List<InlineMediaAsset> = emptyList(),
         val promptTokens: Int,
         val completionTokens: Int,
     ) : OpenRouterStreamEvent
@@ -139,6 +151,7 @@ internal class ReasoningDetailsAssembler {
 class OpenRouterStreamClient(
     private val okHttpClient: OkHttpClient,
     private val documentExtractor: com.example.core.DocumentExtractor? = null,
+    private val inlineMediaManager: InlineMediaManager? = null,
 ) {
 
     companion object {
@@ -151,6 +164,7 @@ class OpenRouterStreamClient(
         conversation: Conversation,
         history: List<ChatMessage>,
         modelSupportsTools: Boolean,
+        modelSupportsImageOutput: Boolean = false,
         clockSnapshot: LiveClockSnapshot,
         use24HourClock: Boolean,
         projectInstructions: String = "",
@@ -158,11 +172,26 @@ class OpenRouterStreamClient(
         postHistoryInstructions: String = "",
         mcpWireTools: List<Pair<String, McpToolDef>> = emptyList(),
         includeLocalWebFetchTool: Boolean = true,
+        endpointOverride: LlmEndpointTarget? = null,
     ): Flow<OpenRouterStreamEvent> = flow {
+        val target = endpointOverride ?: LlmEndpointTarget(
+            completionsUrl = COMPLETIONS_URL,
+            apiKey = apiKey,
+            isOpenRouter = true,
+            providerName = "OpenRouter",
+        )
+        val safeUrl = if (target.isOpenRouter) {
+            COMPLETIONS_URL
+        } else {
+            InlineMediaManager.validateRemoteNetworkUrl(target.completionsUrl, allowHttpLocalhost = true).getOrThrow()
+        }
+
         val payload = buildRequestPayload(
             conversation = conversation,
             history = history,
             modelSupportsTools = modelSupportsTools,
+            modelSupportsImageOutput = modelSupportsImageOutput,
+            isOpenRouter = target.isOpenRouter,
             clockSnapshot = clockSnapshot,
             use24HourClock = use24HourClock,
             projectInstructions = projectInstructions,
@@ -172,17 +201,21 @@ class OpenRouterStreamClient(
             includeLocalWebFetchTool = includeLocalWebFetchTool,
         )
 
-        val request = Request.Builder()
-            .url(COMPLETIONS_URL)
-            .header("Authorization", "Bearer $apiKey")
+        val requestBuilder = Request.Builder()
+            .url(safeUrl)
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
-            .header("HTTP-Referer", "https://aetherrouter.local")
-            .header("X-Title", "AetherRouter")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
 
-        val call = okHttpClient.newCall(request)
+        if (target.apiKey.isNotBlank()) {
+            requestBuilder.header("Authorization", "Bearer ${target.apiKey}")
+        }
+        if (target.isOpenRouter) {
+            requestBuilder.header("HTTP-Referer", "https://aetherrouter.local")
+            requestBuilder.header("X-Title", "AetherRouter")
+        }
+
+        val call = okHttpClient.newCall(requestBuilder.build())
         val response = call.execute()
         response.use { res ->
             if (!res.isSuccessful) {
@@ -199,6 +232,8 @@ class OpenRouterStreamClient(
             val reasoningBuilder = StringBuilder()
             val detailsAssembler = ReasoningDetailsAssembler()
             val citationsByUrl = LinkedHashMap<String, UrlCitation>()
+            val generatedImages = mutableListOf<InlineMediaAsset>()
+            val seenImageKeys = LinkedHashSet<String>()
             val toolCallAccumulators = LinkedHashMap<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>()
             var promptTokens = 0
             var completionTokens = 0
@@ -289,6 +324,44 @@ class OpenRouterStreamClient(
                         }
                         if (added) {
                             emit(OpenRouterStreamEvent.CitationsUpdated(citationsByUrl.values.toList()))
+                        }
+                    }
+
+                    // 3b. Capture native OpenRouter / multimodal generated images (`delta.images` / `message.images`)
+                    val imagesArr = delta?.optJSONArray("images") ?: fullMsg?.optJSONArray("images")
+                    if (imagesArr != null && imagesArr.length() > 0) {
+                        var addedImage = false
+                        for (i in 0 until imagesArr.length()) {
+                            val imgEntry = imagesArr.optJSONObject(i) ?: continue
+                            val rawUrl = imgEntry.optJSONObject("image_url")?.optString("url")
+                                ?: imgEntry.optString("url")
+                                ?: imgEntry.optString("b64_json").takeIf { it.isNotBlank() }?.let { "data:image/png;base64,$it" }
+                                ?: ""
+                            if (rawUrl.isBlank()) continue
+                            val dedupeKey = rawUrl.take(96)
+                            if (!seenImageKeys.add(dedupeKey)) continue
+                            val asset = if (rawUrl.startsWith("data:image/", ignoreCase = true)) {
+                                val mime = rawUrl.substringAfter("data:").substringBefore(';', "image/png")
+                                inlineMediaManager?.cacheBase64Media(rawUrl, mime, conversation.modelId)
+                            } else if (InlineMediaManager.isSafeHttpUrl(rawUrl)) {
+                                InlineMediaAsset(
+                                    id = java.util.UUID.randomUUID().toString(),
+                                    url = rawUrl,
+                                    kind = MediaAssetKind.IMAGE,
+                                    mimeType = InlineMediaManager.inferMimeType(rawUrl, MediaAssetKind.IMAGE),
+                                    title = InlineMediaManager.inferFileName(rawUrl, MediaAssetKind.IMAGE),
+                                    sourceToolName = conversation.modelId,
+                                )
+                            } else {
+                                null
+                            }
+                            if (asset != null) {
+                                generatedImages.add(asset)
+                                addedImage = true
+                            }
+                        }
+                        if (addedImage) {
+                            emit(OpenRouterStreamEvent.ImagesReceived(generatedImages.toList()))
                         }
                     }
 
@@ -418,6 +491,7 @@ class OpenRouterStreamClient(
                     fullReasoning = reasoningBuilder.toString(),
                     reasoningDetailsJson = detailsAssembler.toJsonString(),
                     citations = citationsByUrl.values.toList(),
+                    generatedImages = generatedImages.toList(),
                     promptTokens = promptTokens,
                     completionTokens = completionTokens,
                 ),
@@ -429,6 +503,8 @@ class OpenRouterStreamClient(
         conversation: Conversation,
         history: List<ChatMessage>,
         modelSupportsTools: Boolean,
+        modelSupportsImageOutput: Boolean,
+        isOpenRouter: Boolean,
         clockSnapshot: LiveClockSnapshot,
         use24HourClock: Boolean,
         projectInstructions: String = "",
@@ -439,7 +515,7 @@ class OpenRouterStreamClient(
     ): JSONObject {
         val root = JSONObject()
         root.put("model", conversation.modelId)
-        if (conversation.fallbackModelIds.isNotEmpty()) {
+        if (isOpenRouter && conversation.fallbackModelIds.isNotEmpty()) {
             val modelsArr = JSONArray()
             modelsArr.put(conversation.modelId)
             conversation.fallbackModelIds
@@ -458,13 +534,16 @@ class OpenRouterStreamClient(
         root.put("max_tokens", conversation.maxTokens.coerceIn(256, 65536))
 
         // Reasoning parameter
-        if (conversation.reasoningEffort != ReasoningEffort.NONE) {
+        if (isOpenRouter && conversation.reasoningEffort != ReasoningEffort.NONE) {
             root.put(
                 "reasoning",
                 JSONObject().apply {
                     put("effort", conversation.reasoningEffort.wireValue)
                 },
             )
+        }
+        if (isOpenRouter && modelSupportsImageOutput) {
+            root.put("modalities", JSONArray().put("image").put("text"))
         }
 
         // Build messages array with real-time Android temporal grounding + project + persona + lorebook + summary
@@ -612,8 +691,8 @@ class OpenRouterStreamClient(
 
         val toolsArray = JSONArray()
 
-        // Billing-safe Live Web Search & Fetch Routing
-        if (conversation.webSearchEnabled) {
+        // Billing-safe Live Web Search & Fetch Routing (OpenRouter native features only when targeting OpenRouter)
+        if (isOpenRouter && conversation.webSearchEnabled) {
             val useAgenticTools =
                 conversation.webSearchMode == WebSearchMode.AGENTIC_TOOL && modelSupportsTools
 

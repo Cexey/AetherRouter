@@ -55,6 +55,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.core.ContextCostMetrics
+import com.example.data.model.McpPromptDef
+import com.example.data.model.McpServerConfig
 import com.example.data.model.SlashPromptTemplate
 import com.example.ui.theme.LiveWebActiveColor
 
@@ -259,6 +261,21 @@ sealed class SlashCommandEntry(
         subtitle = template.promptBody.replace('\n', ' ').take(60),
         icon = Icons.Outlined.AutoAwesome,
     )
+    data class McpPrompt(
+        val server: McpServerConfig,
+        val prompt: McpPromptDef,
+    ) : SlashCommandEntry(
+        command = "/${prompt.name}",
+        title = "${prompt.name} • ${server.name}",
+        subtitle = prompt.description.ifBlank {
+            if (prompt.arguments.isNotEmpty()) {
+                "MCP Prompt (${prompt.arguments.joinToString(", ") { it.name }})"
+            } else {
+                "MCP Prompt from ${server.name}"
+            }
+        },
+        icon = Icons.Outlined.AutoAwesome,
+    )
 }
 
 /**
@@ -268,12 +285,13 @@ sealed class SlashCommandEntry(
 fun SlashCommandPalette(
     query: String,
     customTemplates: List<SlashPromptTemplate>,
+    mcpPrompts: List<Pair<McpServerConfig, McpPromptDef>> = emptyList(),
     onSelectCommand: (SlashCommandEntry) -> Unit,
     onManageTemplatesClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val needle = query.trim().lowercase()
-    val allEntries = remember(customTemplates) {
+    val allEntries = remember(customTemplates, mcpPrompts) {
         listOf(
             SlashCommandEntry.ToggleWeb,
             SlashCommandEntry.CompareModels,
@@ -281,7 +299,8 @@ fun SlashCommandPalette(
             SlashCommandEntry.CompressContext,
             SlashCommandEntry.NewChat,
             SlashCommandEntry.ClearChat,
-        ) + customTemplates.map { SlashCommandEntry.CustomTemplate(it) }
+        ) + customTemplates.map { SlashCommandEntry.CustomTemplate(it) } +
+            mcpPrompts.map { (srv, p) -> SlashCommandEntry.McpPrompt(srv, p) }
     }
     val filtered = remember(needle, allEntries) {
         if (needle == "/") allEntries

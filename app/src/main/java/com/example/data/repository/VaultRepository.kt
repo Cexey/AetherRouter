@@ -5,32 +5,46 @@ import com.example.core.ImportedVaultBundle
 import com.example.data.local.AetherDatabase
 import com.example.data.local.CachedModelEntity
 import com.example.data.local.ConversationEntity
+import com.example.data.local.CustomLlmProviderEntity
 import com.example.data.local.CustomStickerEntity
 import com.example.data.local.FolderEntity
 import com.example.data.local.GlobalLorebookEntity
 import com.example.data.local.McpServerEntity
+import com.example.data.local.MediaCreationEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.PersonaCardEntity
+import com.example.data.local.RestMediaConnectorEntity
 import com.example.data.local.SamplerPresetEntity
 import com.example.data.local.SlashPromptTemplateEntity
+import com.example.data.local.VaultApiKeyEntity
 import com.example.data.model.AttachmentKind
 import com.example.data.model.ChatAttachment
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
+import com.example.data.model.CustomLlmProvider
 import com.example.data.model.CustomSticker
 import com.example.data.model.Folder
 import com.example.data.model.GlobalLorebook
+import com.example.data.model.InlineMediaAsset
 import com.example.data.model.LorebookEntry
+import com.example.data.model.McpPromptArgument
+import com.example.data.model.McpPromptDef
 import com.example.data.model.McpServerConfig
 import com.example.data.model.McpToolDef
+import com.example.data.model.MediaAssetKind
+import com.example.data.model.MediaCreation
 import com.example.data.model.MessageSwipe
 import com.example.data.model.ModelInfo
 import com.example.data.model.OpenRouterCreditBalance
 import com.example.data.model.PersonaCard
 import com.example.data.model.ReasoningEffort
+import com.example.data.model.RestMediaConnector
+import com.example.data.model.RestMediaKind
 import com.example.data.model.SamplerPreset
 import com.example.data.model.SlashPromptTemplate
+import com.example.data.model.ToolExecutionMeta
 import com.example.data.model.UrlCitation
+import com.example.data.model.VaultApiKey
 import com.example.data.model.WebSearchEngine
 import com.example.data.model.WebSearchMode
 import com.example.network.OpenRouterApiService
@@ -104,9 +118,13 @@ class VaultRepository(
     private val stickerDao = database.customStickerDao()
     private val personaDao = database.personaCardDao()
     private val mcpServerDao = database.mcpServerDao()
+    private val vaultApiKeyDao = database.vaultApiKeyDao()
     private val globalLorebookDao = database.globalLorebookDao()
     private val samplerPresetDao = database.samplerPresetDao()
     private val slashTemplateDao = database.slashPromptTemplateDao()
+    private val customLlmProviderDao = database.customLlmProviderDao()
+    private val restMediaConnectorDao = database.restMediaConnectorDao()
+    private val mediaCreationDao = database.mediaCreationDao()
 
     val searchIndex = EncryptedSearchIndex()
 
@@ -190,6 +208,111 @@ class VaultRepository(
 
     suspend fun deleteMcpServer(id: String) = withContext(Dispatchers.Default) {
         mcpServerDao.deleteServerById(id)
+    }
+
+    // --- Universal Multi-Provider Encrypted API Key Vault ---
+
+    fun observeVaultApiKeys(): Flow<List<VaultApiKey>> =
+        vaultApiKeyDao.observeAllKeys()
+            .map { entities -> entities.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
+
+    suspend fun getVaultApiKeysOnce(): List<VaultApiKey> = withContext(Dispatchers.Default) {
+        vaultApiKeyDao.getAllKeysOnce().map { it.toDomain() }
+    }
+
+    suspend fun upsertVaultApiKey(key: VaultApiKey) = withContext(Dispatchers.Default) {
+        vaultApiKeyDao.upsertKey(key.copy(updatedAt = System.currentTimeMillis()).toEntity())
+    }
+
+    suspend fun deleteVaultApiKey(id: String) = withContext(Dispatchers.Default) {
+        // Clear any MCP server, custom LLM provider, or REST media connector references
+        for (server in mcpServerDao.getAllServersOnce()) {
+            if (server.vaultKeyId == id) {
+                mcpServerDao.upsertServer(server.copy(vaultKeyId = null))
+            }
+        }
+        for (provider in customLlmProviderDao.getAllProvidersOnce()) {
+            if (provider.vaultKeyId == id) {
+                customLlmProviderDao.upsertProvider(provider.copy(vaultKeyId = null))
+            }
+        }
+        for (connector in restMediaConnectorDao.getAllConnectorsOnce()) {
+            if (connector.vaultKeyId == id) {
+                restMediaConnectorDao.upsertConnector(connector.copy(vaultKeyId = null))
+            }
+        }
+        vaultApiKeyDao.deleteKeyById(id)
+    }
+
+    // --- Universal Custom OpenAI-Compatible LLM Providers ---
+
+    fun observeCustomLlmProviders(): Flow<List<CustomLlmProvider>> =
+        customLlmProviderDao.observeAllProviders()
+            .map { list -> list.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
+
+    suspend fun getCustomLlmProvidersOnce(): List<CustomLlmProvider> = withContext(Dispatchers.Default) {
+        customLlmProviderDao.getAllProvidersOnce().map { it.toDomain() }
+    }
+
+    suspend fun upsertCustomLlmProvider(provider: CustomLlmProvider) = withContext(Dispatchers.Default) {
+        customLlmProviderDao.upsertProvider(provider.toEntity())
+    }
+
+    suspend fun deleteCustomLlmProvider(id: String) = withContext(Dispatchers.Default) {
+        customLlmProviderDao.deleteProviderById(id)
+    }
+
+    // --- Universal Async REST Media Connectors ---
+
+    fun observeRestMediaConnectors(): Flow<List<RestMediaConnector>> =
+        restMediaConnectorDao.observeAllConnectors()
+            .map { list -> list.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
+
+    suspend fun getRestMediaConnectorsOnce(): List<RestMediaConnector> = withContext(Dispatchers.Default) {
+        restMediaConnectorDao.getAllConnectorsOnce().map { it.toDomain() }
+    }
+
+    suspend fun upsertRestMediaConnector(connector: RestMediaConnector) = withContext(Dispatchers.Default) {
+        restMediaConnectorDao.upsertConnector(connector.copy(updatedAt = System.currentTimeMillis()).toEntity())
+    }
+
+    suspend fun deleteRestMediaConnector(id: String) = withContext(Dispatchers.Default) {
+        restMediaConnectorDao.deleteConnectorById(id)
+    }
+
+    // --- Persistent Media Creations Studio Library ---
+
+    fun observeMediaCreations(): Flow<List<MediaCreation>> =
+        mediaCreationDao.observeAllCreations()
+            .map { list -> list.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
+
+    suspend fun getMediaCreationsOnce(): List<MediaCreation> = withContext(Dispatchers.Default) {
+        mediaCreationDao.getAllCreationsOnce().map { it.toDomain() }
+    }
+
+    suspend fun getMediaCreationById(id: String): MediaCreation? = withContext(Dispatchers.Default) {
+        mediaCreationDao.getCreationById(id)?.toDomain()
+    }
+
+    suspend fun upsertMediaCreation(creation: MediaCreation) = withContext(Dispatchers.Default) {
+        mediaCreationDao.upsertCreation(creation.copy(updatedAt = System.currentTimeMillis()).toEntity())
+    }
+
+    suspend fun deleteMediaCreation(id: String) = withContext(Dispatchers.Default) {
+        val existing = mediaCreationDao.getCreationById(id)
+        if (existing != null && existing.localFilePath.isNotBlank()) {
+            runCatching {
+                val f = java.io.File(existing.localFilePath)
+                if (f.exists() && f.absolutePath.contains("/creations/")) {
+                    f.delete()
+                }
+            }
+        }
+        mediaCreationDao.deleteCreationById(id)
     }
 
     // --- Global Lorebooks, Sampler Presets & Slash Templates ---
@@ -349,9 +472,11 @@ class VaultRepository(
 
     suspend fun createConversation(
         modelId: String,
+        providerId: String = "openrouter",
         title: String = "New Conversation",
         folderId: String? = null,
         personaId: String? = null,
+        mcpToolsEnabled: Boolean = false,
         enabledMcpServerIds: List<String> = emptyList(),
         fallbackModelIds: List<String> = emptyList(),
         enabledLorebookIds: List<String> = emptyList(),
@@ -372,6 +497,8 @@ class VaultRepository(
             id = UUID.randomUUID().toString(),
             folderId = folderId,
             personaId = personaId,
+            providerId = providerId.ifBlank { "openrouter" },
+            mcpToolsEnabled = mcpToolsEnabled,
             enabledMcpServerIds = enabledMcpServerIds,
             fallbackModelIds = fallbackModelIds,
             enabledLorebookIds = enabledLorebookIds,
@@ -596,6 +723,8 @@ class VaultRepository(
         id = id,
         folderId = folderId,
         personaId = personaId,
+        providerId = providerId.ifBlank { "openrouter" },
+        mcpToolsEnabled = mcpToolsEnabled,
         enabledMcpServerIds = parseStringListJson(enabledMcpServerIdsJson),
         fallbackModelIds = parseStringListJson(fallbackModelIdsJson),
         enabledLorebookIds = parseStringListJson(enabledLorebookIdsJson),
@@ -624,6 +753,8 @@ class VaultRepository(
         id = id,
         folderId = folderId,
         personaId = personaId,
+        providerId = providerId.ifBlank { "openrouter" },
+        mcpToolsEnabled = mcpToolsEnabled,
         enabledMcpServerIdsJson = serializeStringListJson(enabledMcpServerIds),
         fallbackModelIdsJson = serializeStringListJson(fallbackModelIds),
         enabledLorebookIdsJson = serializeStringListJson(enabledLorebookIds),
@@ -740,6 +871,43 @@ class VaultRepository(
                                 name = tName,
                                 description = o.optString("description", ""),
                                 inputSchemaJson = o.optString("inputSchemaJson", """{"type":"object","properties":{}}"""),
+                                annotationsJson = o.optString("annotationsJson", ""),
+                            ),
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+        val prompts = runCatching {
+            val arr = JSONArray(promptsJson.ifBlank { "[]" })
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val pName = o.optString("name")
+                    if (pName.isNotBlank()) {
+                        val argsArr = o.optJSONArray("arguments")
+                        val args = buildList {
+                            if (argsArr != null) {
+                                for (j in 0 until argsArr.length()) {
+                                    val ao = argsArr.optJSONObject(j) ?: continue
+                                    val aName = ao.optString("name")
+                                    if (aName.isNotBlank()) {
+                                        add(
+                                            McpPromptArgument(
+                                                name = aName,
+                                                description = ao.optString("description", ""),
+                                                required = ao.optBoolean("required", false),
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        add(
+                            McpPromptDef(
+                                name = pName,
+                                description = o.optString("description", ""),
+                                arguments = args,
                             ),
                         )
                     }
@@ -752,8 +920,13 @@ class VaultRepository(
             endpointUrl = cryptoManager.decrypt(endpointUrl),
             authHeaderName = authHeaderName.ifBlank { "Authorization" },
             authHeaderValue = cryptoManager.decrypt(authHeaderValue),
+            vaultKeyId = vaultKeyId,
             isEnabled = isEnabled,
             tools = tools,
+            disabledToolNames = parseStringListJson(disabledToolsJson).toSet(),
+            alwaysAllowedToolNames = parseStringListJson(alwaysAllowedToolsJson).toSet(),
+            prompts = prompts,
+            lastLatencyMs = lastLatencyMs,
             lastSyncedAt = lastSyncedAt,
         )
     }
@@ -766,6 +939,33 @@ class VaultRepository(
                         put("name", t.name)
                         put("description", t.description)
                         put("inputSchemaJson", t.inputSchemaJson)
+                        if (t.annotationsJson.isNotBlank()) {
+                            put("annotationsJson", t.annotationsJson)
+                        }
+                    },
+                )
+            }
+        }
+        val promptsArr = JSONArray().apply {
+            prompts.forEach { p ->
+                put(
+                    JSONObject().apply {
+                        put("name", p.name)
+                        put("description", p.description)
+                        put(
+                            "arguments",
+                            JSONArray().apply {
+                                p.arguments.forEach { a ->
+                                    put(
+                                        JSONObject().apply {
+                                            put("name", a.name)
+                                            put("description", a.description)
+                                            put("required", a.required)
+                                        },
+                                    )
+                                }
+                            },
+                        )
                     },
                 )
             }
@@ -776,11 +976,199 @@ class VaultRepository(
             endpointUrl = cryptoManager.encrypt(endpointUrl),
             authHeaderName = authHeaderName.ifBlank { "Authorization" },
             authHeaderValue = cryptoManager.encrypt(authHeaderValue),
+            vaultKeyId = vaultKeyId,
             isEnabled = isEnabled,
             toolsJson = arr.toString(),
+            disabledToolsJson = serializeStringListJson(disabledToolNames.toList()),
+            alwaysAllowedToolsJson = serializeStringListJson(alwaysAllowedToolNames.toList()),
+            promptsJson = if (prompts.isEmpty()) "" else promptsArr.toString(),
+            lastLatencyMs = lastLatencyMs,
             lastSyncedAt = lastSyncedAt,
         )
     }
+
+    private fun CustomLlmProviderEntity.toDomain(): CustomLlmProvider {
+        val decryptedName = cryptoManager.decrypt(name).ifBlank { "Custom Provider" }
+        val models = runCatching {
+            val arr = JSONArray(modelsJson.ifBlank { "[]" })
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val mId = o.optString("id")
+                    if (mId.isNotBlank()) {
+                        add(
+                            ModelInfo(
+                                id = mId,
+                                name = o.optString("name", mId),
+                                company = o.optString("company", decryptedName),
+                                providerId = id,
+                                providerName = decryptedName,
+                                description = o.optString("description", ""),
+                                contextLength = o.optInt("contextLength", 128_000),
+                                supportsVision = o.optBoolean("supportsVision", true),
+                                supportsReasoning = o.optBoolean("supportsReasoning", false),
+                                supportsTools = o.optBoolean("supportsTools", true),
+                                supportsImageOutput = o.optBoolean("supportsImageOutput", false),
+                                isFree = o.optBoolean("isFree", false),
+                                fetchedAt = lastSyncedAt,
+                            ),
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+        return CustomLlmProvider(
+            id = id,
+            name = decryptedName,
+            baseUrl = cryptoManager.decrypt(baseUrl),
+            vaultKeyId = vaultKeyId,
+            directApiKey = cryptoManager.decrypt(directApiKey),
+            isEnabled = isEnabled,
+            models = models,
+            lastSyncedAt = lastSyncedAt,
+        )
+    }
+
+    private fun CustomLlmProvider.toEntity(): CustomLlmProviderEntity {
+        val arr = JSONArray().apply {
+            models.forEach { m ->
+                put(
+                    JSONObject().apply {
+                        put("id", m.id)
+                        put("name", m.name)
+                        put("company", m.company)
+                        put("description", m.description)
+                        put("contextLength", m.contextLength)
+                        put("supportsVision", m.supportsVision)
+                        put("supportsReasoning", m.supportsReasoning)
+                        put("supportsTools", m.supportsTools)
+                        put("supportsImageOutput", m.supportsImageOutput)
+                        put("isFree", m.isFree)
+                    },
+                )
+            }
+        }
+        return CustomLlmProviderEntity(
+            id = id,
+            name = cryptoManager.encrypt(name.trim()),
+            baseUrl = cryptoManager.encrypt(baseUrl.trim()),
+            vaultKeyId = vaultKeyId,
+            directApiKey = cryptoManager.encrypt(directApiKey.trim()),
+            isEnabled = isEnabled,
+            modelsJson = arr.toString(),
+            lastSyncedAt = lastSyncedAt,
+        )
+    }
+
+    private fun RestMediaConnectorEntity.toDomain() = RestMediaConnector(
+        id = id,
+        name = cryptoManager.decrypt(name).ifBlank { "Media Connector" },
+        mediaKind = RestMediaKind.fromString(mediaKind),
+        submitUrl = cryptoManager.decrypt(submitUrl),
+        authHeaderName = authHeaderName.ifBlank { "Authorization" },
+        authHeaderValue = cryptoManager.decrypt(authHeaderValue),
+        vaultKeyId = vaultKeyId,
+        requestBodyTemplate = cryptoManager.decrypt(requestBodyTemplate).ifBlank { RestMediaConnector.DEFAULT_REQUEST_TEMPLATE },
+        defaultModel = defaultModel,
+        asyncPollingEnabled = asyncPollingEnabled,
+        pollUrlTemplate = cryptoManager.decrypt(pollUrlTemplate),
+        pollUrlJsonPath = pollUrlJsonPath,
+        jobIdJsonPath = jobIdJsonPath,
+        statusJsonPath = statusJsonPath,
+        doneStatusValues = doneStatusValues,
+        failedStatusValues = failedStatusValues,
+        outputMediaJsonPath = outputMediaJsonPath,
+        pollIntervalMs = pollIntervalMs,
+        maxPollTimeoutMs = maxPollTimeoutMs,
+        isEnabled = isEnabled,
+        exposeAsChatTool = exposeAsChatTool,
+        alwaysAllowInChat = alwaysAllowInChat,
+        updatedAt = updatedAt,
+    )
+
+    private fun RestMediaConnector.toEntity() = RestMediaConnectorEntity(
+        id = id,
+        name = cryptoManager.encrypt(name.trim()),
+        mediaKind = mediaKind.name,
+        submitUrl = cryptoManager.encrypt(submitUrl.trim()),
+        authHeaderName = authHeaderName.ifBlank { "Authorization" }.trim(),
+        authHeaderValue = cryptoManager.encrypt(authHeaderValue.trim()),
+        vaultKeyId = vaultKeyId,
+        requestBodyTemplate = cryptoManager.encrypt(requestBodyTemplate),
+        defaultModel = defaultModel.trim(),
+        asyncPollingEnabled = asyncPollingEnabled,
+        pollUrlTemplate = cryptoManager.encrypt(pollUrlTemplate.trim()),
+        pollUrlJsonPath = pollUrlJsonPath.trim(),
+        jobIdJsonPath = jobIdJsonPath.trim(),
+        statusJsonPath = statusJsonPath.trim(),
+        doneStatusValues = doneStatusValues.trim(),
+        failedStatusValues = failedStatusValues.trim(),
+        outputMediaJsonPath = outputMediaJsonPath.trim(),
+        pollIntervalMs = pollIntervalMs.coerceIn(1000L, 30_000L),
+        maxPollTimeoutMs = maxPollTimeoutMs.coerceIn(15_000L, 600_000L),
+        isEnabled = isEnabled,
+        exposeAsChatTool = exposeAsChatTool,
+        alwaysAllowInChat = alwaysAllowInChat,
+        updatedAt = updatedAt,
+    )
+
+    private fun MediaCreationEntity.toDomain() = MediaCreation(
+        id = id,
+        kind = MediaAssetKind.fromString(kind),
+        title = cryptoManager.decrypt(title).ifBlank { "Creation" },
+        prompt = cryptoManager.decrypt(prompt),
+        notes = cryptoManager.decrypt(notes),
+        collectionTag = cryptoManager.decrypt(collectionTag).ifBlank { "Uncategorized" },
+        isFavorite = isFavorite,
+        localFilePath = localFilePath,
+        remoteUrl = cryptoManager.decrypt(remoteUrl),
+        mimeType = mimeType,
+        sourceLabel = cryptoManager.decrypt(sourceLabel),
+        sourceConversationId = sourceConversationId,
+        width = width,
+        height = height,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+    )
+
+    private fun MediaCreation.toEntity() = MediaCreationEntity(
+        id = id,
+        kind = kind.name,
+        title = cryptoManager.encrypt(title.trim()),
+        prompt = cryptoManager.encrypt(prompt),
+        notes = cryptoManager.encrypt(notes),
+        collectionTag = cryptoManager.encrypt(collectionTag.trim().ifBlank { "Uncategorized" }),
+        isFavorite = isFavorite,
+        localFilePath = localFilePath,
+        remoteUrl = cryptoManager.encrypt(remoteUrl),
+        mimeType = mimeType,
+        sourceLabel = cryptoManager.encrypt(sourceLabel),
+        sourceConversationId = sourceConversationId,
+        width = width,
+        height = height,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+    )
+
+    private fun VaultApiKeyEntity.toDomain() = VaultApiKey(
+        id = id,
+        label = cryptoManager.decrypt(label).ifBlank { "API Key" },
+        providerHint = cryptoManager.decrypt(providerHint),
+        secretValue = cryptoManager.decrypt(secretValue),
+        headerName = headerName.ifBlank { "Authorization" },
+        useBearerPrefix = useBearerPrefix,
+        updatedAt = updatedAt,
+    )
+
+    private fun VaultApiKey.toEntity() = VaultApiKeyEntity(
+        id = id,
+        label = cryptoManager.encrypt(label.trim()),
+        providerHint = cryptoManager.encrypt(providerHint.trim()),
+        secretValue = cryptoManager.encrypt(secretValue.trim()),
+        headerName = headerName.ifBlank { "Authorization" }.trim(),
+        useBearerPrefix = useBearerPrefix,
+        updatedAt = updatedAt,
+    )
 
     private fun serializeStringListJson(items: List<String>): String {
         if (items.isEmpty()) return ""
@@ -892,8 +1280,10 @@ class VaultRepository(
     private fun MessageEntity.toDomain(): ChatMessage {
         val citations = parseCitationsJson(cryptoManager.decrypt(citationsJson))
         val attachments = parseAttachmentsJson(cryptoManager.decrypt(attachmentsJson))
+        val mediaAssets = parseMediaAssetsJson(cryptoManager.decrypt(mediaAssetsJson))
         val reactions = parseReactionsJson(reactionsJson)
         val swipes = parseSwipesJson(cryptoManager.decrypt(swipesJson))
+        val toolMeta = parseToolMetaJson(cryptoManager.decrypt(toolMetaJson))
         return ChatMessage(
             id = id,
             conversationId = conversationId,
@@ -904,12 +1294,14 @@ class VaultRepository(
             thinkingDurationMs = thinkingDurationMs,
             citations = citations,
             attachments = attachments,
+            mediaAssets = mediaAssets,
             reactions = reactions,
             modelUsed = modelUsed,
             promptTokens = promptTokens,
             completionTokens = completionTokens,
             toolCallsJson = cryptoManager.decrypt(toolCallsJson),
             toolCallId = toolCallId,
+            toolMeta = toolMeta,
             swipes = swipes,
             activeSwipeIndex = activeSwipeIndex,
             createdAt = createdAt,
@@ -926,16 +1318,49 @@ class VaultRepository(
         thinkingDurationMs = thinkingDurationMs,
         citationsJson = cryptoManager.encrypt(serializeCitationsJson(citations)),
         attachmentsJson = cryptoManager.encrypt(serializeAttachmentsJson(attachments)),
+        mediaAssetsJson = cryptoManager.encrypt(serializeMediaAssetsJson(mediaAssets)),
         reactionsJson = serializeReactionsJson(reactions),
         modelUsed = modelUsed,
         promptTokens = promptTokens,
         completionTokens = completionTokens,
         toolCallsJson = cryptoManager.encrypt(toolCallsJson),
         toolCallId = toolCallId,
+        toolMetaJson = cryptoManager.encrypt(serializeToolMetaJson(toolMeta)),
         swipesJson = cryptoManager.encrypt(serializeSwipesJson(swipes)),
         activeSwipeIndex = activeSwipeIndex,
         createdAt = createdAt,
     )
+
+    private fun serializeToolMetaJson(meta: ToolExecutionMeta?): String {
+        if (meta == null) return ""
+        return JSONObject().apply {
+            put("toolName", meta.toolName)
+            put("serverName", meta.serverName)
+            put("serverId", meta.serverId)
+            put("sourceKind", meta.sourceKind)
+            put("argumentsJson", meta.argumentsJson)
+            put("durationMs", meta.durationMs)
+            put("isError", meta.isError)
+        }.toString()
+    }
+
+    private fun parseToolMetaJson(raw: String): ToolExecutionMeta? {
+        if (raw.isBlank()) return null
+        return runCatching {
+            val o = JSONObject(raw)
+            val name = o.optString("toolName")
+            if (name.isBlank()) return null
+            ToolExecutionMeta(
+                toolName = name,
+                serverName = o.optString("serverName", ""),
+                serverId = o.optString("serverId", ""),
+                sourceKind = o.optString("sourceKind", "mcp"),
+                argumentsJson = o.optString("argumentsJson", "{}"),
+                durationMs = o.optLong("durationMs", 0L),
+                isError = o.optBoolean("isError", false),
+            )
+        }.getOrNull()
+    }
 
     private fun serializeSwipesJson(swipes: List<MessageSwipe>): String {
         if (swipes.isEmpty()) return ""
@@ -1095,6 +1520,52 @@ class VaultRepository(
                             sizeBytes = o.optLong("sizeBytes", 0L),
                         ),
                     )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun serializeMediaAssetsJson(assets: List<InlineMediaAsset>): String {
+        if (assets.isEmpty()) return ""
+        val arr = JSONArray()
+        for (m in assets) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", m.id)
+                    put("url", m.url)
+                    put("kind", m.kind.name)
+                    put("mimeType", m.mimeType)
+                    put("title", m.title)
+                    put("sourceToolName", m.sourceToolName)
+                    put("localFilePath", m.localFilePath)
+                },
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun parseMediaAssetsJson(raw: String): List<InlineMediaAsset> {
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val url = o.optString("url")
+                    val localPath = o.optString("localFilePath", "")
+                    if (url.isNotBlank() || localPath.isNotBlank()) {
+                        add(
+                            InlineMediaAsset(
+                                id = o.optString("id", UUID.randomUUID().toString()),
+                                url = url,
+                                kind = MediaAssetKind.fromString(o.optString("kind")),
+                                mimeType = o.optString("mimeType", ""),
+                                title = o.optString("title", ""),
+                                sourceToolName = o.optString("sourceToolName", ""),
+                                localFilePath = localPath,
+                            ),
+                        )
+                    }
                 }
             }
         }.getOrDefault(emptyList())

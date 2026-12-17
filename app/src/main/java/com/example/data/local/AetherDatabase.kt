@@ -16,11 +16,15 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CustomStickerEntity::class,
         PersonaCardEntity::class,
         McpServerEntity::class,
+        VaultApiKeyEntity::class,
         GlobalLorebookEntity::class,
         SamplerPresetEntity::class,
         SlashPromptTemplateEntity::class,
+        CustomLlmProviderEntity::class,
+        RestMediaConnectorEntity::class,
+        MediaCreationEntity::class,
     ],
-    version = 4,
+    version = 6,
     exportSchema = false,
 )
 abstract class AetherDatabase : RoomDatabase() {
@@ -31,9 +35,13 @@ abstract class AetherDatabase : RoomDatabase() {
     abstract fun customStickerDao(): CustomStickerDao
     abstract fun personaCardDao(): PersonaCardDao
     abstract fun mcpServerDao(): McpServerDao
+    abstract fun vaultApiKeyDao(): VaultApiKeyDao
     abstract fun globalLorebookDao(): GlobalLorebookDao
     abstract fun samplerPresetDao(): SamplerPresetDao
     abstract fun slashPromptTemplateDao(): SlashPromptTemplateDao
+    abstract fun customLlmProviderDao(): CustomLlmProviderDao
+    abstract fun restMediaConnectorDao(): RestMediaConnectorDao
+    abstract fun mediaCreationDao(): MediaCreationDao
 
     companion object {
         private val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -139,6 +147,109 @@ abstract class AetherDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `conversations` ADD COLUMN `mcpToolsEnabled` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `mediaAssetsJson` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `mcp_servers` ADD COLUMN `vaultKeyId` TEXT")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `vault_api_keys` (
+                        `id` TEXT NOT NULL,
+                        `label` TEXT NOT NULL,
+                        `providerHint` TEXT NOT NULL,
+                        `secretValue` TEXT NOT NULL,
+                        `headerName` TEXT NOT NULL,
+                        `useBearerPrefix` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `conversations` ADD COLUMN `providerId` TEXT NOT NULL DEFAULT 'openrouter'")
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `toolMetaJson` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `mcp_servers` ADD COLUMN `disabledToolsJson` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `mcp_servers` ADD COLUMN `alwaysAllowedToolsJson` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `mcp_servers` ADD COLUMN `promptsJson` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `mcp_servers` ADD COLUMN `lastLatencyMs` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `custom_llm_providers` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `baseUrl` TEXT NOT NULL,
+                        `vaultKeyId` TEXT,
+                        `directApiKey` TEXT NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `modelsJson` TEXT NOT NULL,
+                        `lastSyncedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `rest_media_connectors` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `mediaKind` TEXT NOT NULL,
+                        `submitUrl` TEXT NOT NULL,
+                        `authHeaderName` TEXT NOT NULL,
+                        `authHeaderValue` TEXT NOT NULL,
+                        `vaultKeyId` TEXT,
+                        `requestBodyTemplate` TEXT NOT NULL,
+                        `defaultModel` TEXT NOT NULL,
+                        `asyncPollingEnabled` INTEGER NOT NULL,
+                        `pollUrlTemplate` TEXT NOT NULL,
+                        `pollUrlJsonPath` TEXT NOT NULL,
+                        `jobIdJsonPath` TEXT NOT NULL,
+                        `statusJsonPath` TEXT NOT NULL,
+                        `doneStatusValues` TEXT NOT NULL,
+                        `failedStatusValues` TEXT NOT NULL,
+                        `outputMediaJsonPath` TEXT NOT NULL,
+                        `pollIntervalMs` INTEGER NOT NULL,
+                        `maxPollTimeoutMs` INTEGER NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `exposeAsChatTool` INTEGER NOT NULL,
+                        `alwaysAllowInChat` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `media_creations` (
+                        `id` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `prompt` TEXT NOT NULL,
+                        `notes` TEXT NOT NULL,
+                        `collectionTag` TEXT NOT NULL,
+                        `isFavorite` INTEGER NOT NULL,
+                        `localFilePath` TEXT NOT NULL,
+                        `remoteUrl` TEXT NOT NULL,
+                        `mimeType` TEXT NOT NULL,
+                        `sourceLabel` TEXT NOT NULL,
+                        `sourceConversationId` TEXT,
+                        `width` INTEGER NOT NULL,
+                        `height` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_creations_createdAt` ON `media_creations` (`createdAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_creations_kind` ON `media_creations` (`kind`)")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AetherDatabase? = null
 
@@ -149,7 +260,7 @@ abstract class AetherDatabase : RoomDatabase() {
                     AetherDatabase::class.java,
                     "aetherrouter_vault.db",
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration(dropAllTables = false)
                     .build()
                     .also { INSTANCE = it }

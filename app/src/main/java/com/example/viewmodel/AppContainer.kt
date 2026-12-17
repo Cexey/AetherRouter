@@ -33,10 +33,12 @@ class AppContainer(context: Context) {
     val preferencesRepository: PreferencesRepository = PreferencesRepository(appContext, cryptoManager)
 
     val okHttpClient = OpenRouterNetworkFactory.createOkHttpClient()
+    val inlineMediaManager = com.example.core.InlineMediaManager(appContext, okHttpClient)
     val openRouterApi = OpenRouterNetworkFactory.createApiService(okHttpClient)
-    val streamClient = OpenRouterStreamClient(okHttpClient, documentExtractor)
+    val streamClient = OpenRouterStreamClient(okHttpClient, documentExtractor, inlineMediaManager)
     val liveWebFetcher = LiveWebFetcher(okHttpClient)
-    val mcpClient = McpJsonRpcClient(okHttpClient)
+    val mcpClient = McpJsonRpcClient(okHttpClient, inlineMediaManager)
+    val restMediaClient = com.example.network.RestMediaConnectorClient(okHttpClient, inlineMediaManager)
     val usageRepository = UsageRepository(okHttpClient)
     val gitHubRepository = GitHubRepository(okHttpClient)
 
@@ -48,11 +50,12 @@ class AppContainer(context: Context) {
 
     /**
      * Wipes all volatile sensitive caches (decrypted search index, usage/activity snapshots,
-     * and GitHub repo/account listings) from memory when Biometric Vault Lock engages.
+     * active MCP session tokens, and GitHub repo/account listings) from memory when Biometric Vault Lock engages.
      */
     fun clearSensitiveMemoryCaches() {
         vaultRepository.searchIndex.clearMemoryCache()
         usageRepository.clearMemoryCache()
         gitHubRepository.clearMemoryCache()
+        mcpClient.clearSessions()
     }
 }

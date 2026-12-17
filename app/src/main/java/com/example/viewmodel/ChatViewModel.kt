@@ -10,6 +10,7 @@ import com.example.core.ContextAndCostEstimator
 import com.example.core.ContextCostMetrics
 import com.example.core.DocumentExtractor
 import com.example.core.ExportManager
+import com.example.core.InlineMediaManager
 import com.example.core.LiveClockProvider
 import com.example.core.LiveClockSnapshot
 import com.example.core.PersonaCardEngine
@@ -17,6 +18,8 @@ import com.example.core.SmartReplyGenerator
 import com.example.core.VoiceEngineManager
 import com.example.core.VoiceUiState
 import com.example.data.local.PreferencesRepository
+import com.example.data.model.ActiveMcpToolExecution
+import com.example.data.model.ActiveMediaGenerationJob
 import com.example.data.model.AppPreferences
 import com.example.data.model.AppearanceConfig
 import com.example.data.model.AttachmentKind
@@ -24,6 +27,7 @@ import com.example.data.model.ChatAttachment
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
 import com.example.data.model.CreatorProfile
+import com.example.data.model.CustomLlmProvider
 import com.example.data.model.CustomSticker
 import com.example.data.model.ExportFormat
 import com.example.data.model.Folder
@@ -31,36 +35,54 @@ import com.example.data.model.GitHubContentEntry
 import com.example.data.model.GitHubPendingPush
 import com.example.data.model.GitHubRepoSummary
 import com.example.data.model.GlobalLorebook
+import com.example.data.model.ImageEditTransform
+import com.example.data.model.InlineMediaAsset
 import com.example.data.model.LinkOpenBehavior
 import com.example.data.model.LiveArtifactPreviewRequest
+import com.example.data.model.McpPromptDef
 import com.example.data.model.McpServerConfig
+import com.example.data.model.McpServerHealthResult
 import com.example.data.model.McpToolDef
+import com.example.data.model.McpTrustScope
+import com.example.data.model.MediaAssetKind
+import com.example.data.model.MediaCreation
 import com.example.data.model.MessageSwipe
 import com.example.data.model.ModelInfo
 import com.example.data.model.OpenRouterActivityBreakdown
 import com.example.data.model.OpenRouterAlertState
 import com.example.data.model.OpenRouterCreditBalance
 import com.example.data.model.OpenRouterUsageSnapshot
+import com.example.data.model.PendingMcpToolConfirmation
 import com.example.data.model.PersonaCard
 import com.example.data.model.ReasoningEffort
+import com.example.data.model.RestMediaConnector
+import com.example.data.model.RestMediaKind
 import com.example.data.model.SamplerPreset
 import com.example.data.model.SlashPromptTemplate
 import com.example.data.model.ThemeMode
+import com.example.data.model.ToolExecutionMeta
 import com.example.data.model.UrlCitation
+import com.example.data.model.VaultApiKey
 import com.example.data.model.WebSearchEngine
 import com.example.data.model.WebSearchMode
 import com.example.data.repository.UsageRepository
 import com.example.data.repository.VaultRepository
 import com.example.network.GitHubRepository
 import com.example.network.LiveWebFetcher
+import com.example.network.LlmEndpointTarget
 import com.example.network.McpJsonRpcClient
 import com.example.network.OpenRouterApiException
 import com.example.network.OpenRouterStreamClient
 import com.example.network.OpenRouterStreamEvent
+import com.example.network.RestMediaConnectorClient
+import com.example.network.RestMediaExecutionParams
 import com.example.network.ToolCallPayload
 import com.example.ui.components.GitHubStudioUiState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -133,7 +155,12 @@ data class ChatWorkspaceUiState(
     val personas: List<PersonaCard> = emptyList(),
     val activePersona: PersonaCard? = null,
     val mcpServers: List<McpServerConfig> = emptyList(),
+    val vaultApiKeys: List<VaultApiKey> = emptyList(),
     val isSyncingMcpServerId: String? = null,
+    val draftMcpToolsEnabled: Boolean = false,
+    val pendingMcpConfirmation: PendingMcpToolConfirmation? = null,
+    val activeMcpExecution: ActiveMcpToolExecution? = null,
+    val savingMediaIds: Set<String> = emptySet(),
     val voiceState: VoiceUiState = VoiceUiState(),
     val smartReplies: List<String> = emptyList(),
     val contextCostMetrics: ContextCostMetrics = ContextCostMetrics(),
@@ -151,7 +178,29 @@ data class ChatWorkspaceUiState(
     val openRouterAlert: OpenRouterAlertState? = null,
     val liveArtifactPreview: LiveArtifactPreviewRequest? = null,
     val gitHubState: GitHubStudioUiState = GitHubStudioUiState(),
-)
+    val customLlmProviders: List<CustomLlmProvider> = emptyList(),
+    val restMediaConnectors: List<RestMediaConnector> = emptyList(),
+    val mediaCreations: List<MediaCreation> = emptyList(),
+    val mcpHealthByServerId: Map<String, McpServerHealthResult> = emptyMap(),
+    val testingMcpServerId: String? = null,
+    val activeMediaGenJob: ActiveMediaGenerationJob? = null,
+    val isVisualEditSaving: Boolean = false,
+) {
+    val isMcpToolsActiveForChat: Boolean
+        get() = activeConversation?.let { it.mcpToolsEnabled || it.enabledMcpServerIds.isNotEmpty() }
+            ?: draftMcpToolsEnabled
+
+    val globallyEnabledMcpServerCount: Int
+        get() = mcpServers.count { it.isEnabled }
+
+    val globallyEnabledToolSourceCount: Int
+        get() = mcpServers.count { it.isEnabled } + restMediaConnectors.count { it.isEnabled && it.exposeAsChatTool }
+
+    val mcpSlashPrompts: List<Pair<McpServerConfig, McpPromptDef>>
+        get() = mcpServers.filter { it.isEnabled }.flatMap { srv ->
+            srv.prompts.map { srv to it }
+        }
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModel(
@@ -164,6 +213,8 @@ class ChatViewModel(
     private val exportManager: ExportManager,
     private val personaCardEngine: PersonaCardEngine,
     private val mcpClient: McpJsonRpcClient,
+    private val restMediaClient: RestMediaConnectorClient,
+    private val inlineMediaManager: InlineMediaManager,
     private val voiceEngineManager: VoiceEngineManager,
     private val usageRepository: UsageRepository,
     private val gitHubRepository: GitHubRepository,
@@ -171,7 +222,9 @@ class ChatViewModel(
 
     private data class DraftConversationConfig(
         val modelId: String? = null,
+        val providerId: String = "openrouter",
         val folderId: String? = null,
+        val mcpToolsEnabled: Boolean = false,
         val systemPromptOverride: String = "",
         val temperature: Float = 0.7f,
         val topP: Float = 1.0f,
@@ -197,6 +250,13 @@ class ChatViewModel(
     private val isProcessingAttachment = MutableStateFlow(false)
     private val isFetchingWebpage = MutableStateFlow(false)
     private val isSyncingMcpServerId = MutableStateFlow<String?>(null)
+    private val testingMcpServerId = MutableStateFlow<String?>(null)
+    private val mcpHealthByServerId = MutableStateFlow<Map<String, McpServerHealthResult>>(emptyMap())
+    private val pendingMcpConfirmation = MutableStateFlow<PendingMcpToolConfirmation?>(null)
+    private val activeMcpExecution = MutableStateFlow<ActiveMcpToolExecution?>(null)
+    private val activeMediaGenJob = MutableStateFlow<ActiveMediaGenerationJob?>(null)
+    private val isVisualEditSaving = MutableStateFlow(false)
+    private val savingMediaIds = MutableStateFlow<Set<String>>(emptySet())
     private val snackbarMessage = MutableStateFlow<String?>(null)
     private val inAppBrowserUrl = MutableStateFlow<String?>(null)
     private val pendingLinkChoiceUrl = MutableStateFlow<String?>(null)
@@ -210,7 +270,11 @@ class ChatViewModel(
     private val compareState = MutableStateFlow(ModelCompareUiState())
     private val lastMatchedLorebookCount = MutableStateFlow(0)
 
+    private val sessionApprovedTools = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private var activeStreamJob: Job? = null
+    private var activeMcpCallJob: Job? = null
+    private var activeStudioMediaJob: Job? = null
+    private var pendingMcpDecision: CompletableDeferred<McpTrustScope?>? = null
     private var compareJobA: Job? = null
     private var compareJobB: Job? = null
     private var searchJob: Job? = null
@@ -299,16 +363,36 @@ class ChatViewModel(
         Tuple5(usageSnap, activity, loadingAct, alert, previewAndGh)
     }
 
+    private val mcpRuntimeFlow = combine(
+        vaultRepository.observeVaultApiKeys(),
+        draftConfig,
+        pendingMcpConfirmation,
+        activeMcpExecution,
+        savingMediaIds,
+    ) { keys, draft, pendingConfirm, activeExec, savingIds ->
+        Tuple5(keys, draft.mcpToolsEnabled, pendingConfirm, activeExec, savingIds)
+    }
+
+    private val powerSuiteFlow = combine(
+        vaultRepository.observeCustomLlmProviders(),
+        vaultRepository.observeRestMediaConnectors(),
+        vaultRepository.observeMediaCreations(),
+        combine(mcpHealthByServerId, testingMcpServerId) { health, testing -> health to testing },
+        combine(activeMediaGenJob, isVisualEditSaving) { job, savingEdit -> job to savingEdit },
+    ) { providers, connectors, creations, healthPair, studioPair ->
+        Tuple5(providers, connectors, creations, healthPair, studioPair)
+    }
+
     private val powerToolsFlow = combine(
         vaultRepository.observePersonas(),
         vaultRepository.observeMcpServers(),
-        isSyncingMcpServerId,
-        voiceEngineManager.state,
+        combine(isSyncingMcpServerId, mcpRuntimeFlow) { syncingId, mcpRuntime -> syncingId to mcpRuntime },
+        combine(voiceEngineManager.state, powerSuiteFlow) { voice, suite -> voice to suite },
         combine(extrasFlow, lastMatchedLorebookCount, phase4UsageFlow) { ext, loreCount, p4 ->
             Triple(ext, loreCount, p4)
         },
-    ) { personas, mcpServers, syncingId, voice, extTriple ->
-        Tuple5(personas, mcpServers, syncingId, voice, extTriple)
+    ) { personas, mcpServers, mcpPair, voiceAndSuite, extTriple ->
+        Tuple5(personas, mcpServers, mcpPair, voiceAndSuite, extTriple)
     }
 
     val uiState: StateFlow<ChatWorkspaceUiState> = combine(
@@ -320,14 +404,24 @@ class ChatViewModel(
     ) { base, interaction, mediaFolder, overlay, power ->
         val prefs = base.a
         val activeConv = base.d
-        val allModels = base.e
+        val (voiceState, suite) = power.d
+        val customProviders = suite.a
+        val restConnectors = suite.b
+        val mediaCreations = suite.c
+        val (mcpHealthMap, testingServerId) = suite.d
+        val (activeMediaJob, visualEditSaving) = suite.e
+
+        val allModels = base.e + customProviders.filter { it.isEnabled }.flatMap { it.models }
         val modelId = activeConv?.modelId ?: prefs.defaultModelId
+        val activeProviderId = activeConv?.providerId ?: draftConfig.value.providerId
         val modelById = allModels.associateBy { it.id }
-        val activeModel = modelById[modelId]
+        val activeModel = allModels.firstOrNull { it.id == modelId && it.providerId == activeProviderId }
+            ?: modelById[modelId]
         val msgs = interaction.a
         val stream = interaction.b
         val activePersona = activeConv?.personaId?.let { pid -> power.a.firstOrNull { it.id == pid } }
         val (extras, matchedLoreCount, p4) = power.e
+        val (syncingMcpId, mcpRuntime) = power.c
         val enabledLorebooks = if (activeConv != null && activeConv.enabledLorebookIds.isNotEmpty()) {
             extras.a.filter { it.id in activeConv.enabledLorebookIds }
         } else {
@@ -375,8 +469,13 @@ class ChatViewModel(
             personas = power.a,
             activePersona = activePersona,
             mcpServers = power.b,
-            isSyncingMcpServerId = power.c,
-            voiceState = power.d,
+            vaultApiKeys = mcpRuntime.a,
+            isSyncingMcpServerId = syncingMcpId,
+            draftMcpToolsEnabled = mcpRuntime.b,
+            pendingMcpConfirmation = mcpRuntime.c,
+            activeMcpExecution = mcpRuntime.d,
+            savingMediaIds = mcpRuntime.e,
+            voiceState = voiceState,
             smartReplies = smartReplies,
             contextCostMetrics = metrics,
             creditBalance = extras.d ?: p4.a?.toLegacyCreditBalance(),
@@ -393,6 +492,13 @@ class ChatViewModel(
             openRouterAlert = p4.d,
             liveArtifactPreview = artifactPreview,
             gitHubState = ghUi,
+            customLlmProviders = customProviders,
+            restMediaConnectors = restConnectors,
+            mediaCreations = mediaCreations,
+            mcpHealthByServerId = mcpHealthMap,
+            testingMcpServerId = testingServerId,
+            activeMediaGenJob = activeMediaJob,
+            isVisualEditSaving = visualEditSaving,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -405,6 +511,7 @@ class ChatViewModel(
             vaultRepository.ensureStarterModelsSeeded()
             vaultRepository.ensureStarterPresetsSeeded()
             vaultRepository.pruneEmptyDraftConversations()
+            backfillExistingChatMediaToCreationsIfEmpty()
             val savedKey = preferencesRepository.getDecryptedApiKey()
             if (savedKey.isNotBlank()) {
                 refreshCreditBalance(silent = true)
@@ -412,6 +519,31 @@ class ChatViewModel(
             val savedMgmt = preferencesRepository.getDecryptedManagementApiKey()
             if (savedMgmt.isNotBlank()) {
                 refreshActivityBreakdown(silent = true)
+            }
+        }
+    }
+
+    private suspend fun backfillExistingChatMediaToCreationsIfEmpty() {
+        runCatching {
+            val existing = vaultRepository.getMediaCreationsOnce()
+            if (existing.isNotEmpty()) return
+            val convs = vaultRepository.observeConversations().first()
+            val seen = LinkedHashSet<String>()
+            for (conv in convs.take(25)) {
+                val msgs = vaultRepository.getMessagesOnce(conv.id)
+                for (msg in msgs) {
+                    for (asset in msg.mediaAssets) {
+                        val dedupKey = asset.localFilePath.ifBlank { asset.url }
+                        if (dedupKey.isBlank() || !seen.add(dedupKey)) continue
+                        archiveInlineAssetAsCreation(
+                            asset = asset,
+                            prompt = "",
+                            sourceLabel = asset.sourceToolName.ifBlank { conv.title },
+                            conversationId = conv.id,
+                            createdAt = msg.createdAt,
+                        )
+                    }
+                }
             }
         }
     }
@@ -463,22 +595,27 @@ class ChatViewModel(
 
     fun selectModelForActiveConversation(model: ModelInfo) {
         viewModelScope.launch {
-            preferencesRepository.setDefaultModelId(model.id)
+            if (model.providerId == "openrouter") {
+                preferencesRepository.setDefaultModelId(model.id)
+            }
             val current = activeConversationId.value?.let { vaultRepository.getConversation(it) }
             if (current != null) {
                 vaultRepository.updateConversation(
                     current.copy(
                         modelId = model.id,
+                        providerId = model.providerId.ifBlank { "openrouter" },
                         contextWindowLimit = model.contextLength.coerceAtLeast(8_192),
                     ),
                 )
             } else {
                 draftConfig.value = draftConfig.value.copy(
                     modelId = model.id,
+                    providerId = model.providerId.ifBlank { "openrouter" },
                     contextWindowLimit = model.contextLength.coerceAtLeast(8_192),
                 )
             }
-            showSnackbar("Switched model to ${model.name}")
+            val providerSuffix = if (model.providerId != "openrouter") " (${model.providerName})" else ""
+            showSnackbar("Switched model to ${model.name}$providerSuffix")
         }
     }
 
@@ -577,15 +714,55 @@ class ChatViewModel(
         }
     }
 
+    private suspend fun resolveEndpointForConversation(providerId: String): Result<LlmEndpointTarget> {
+        val cleanProvider = providerId.ifBlank { "openrouter" }
+        if (cleanProvider == "openrouter") {
+            val apiKey = preferencesRepository.getDecryptedApiKey()
+            if (apiKey.isBlank()) {
+                return Result.failure(IllegalStateException("Add your OpenRouter API key in Settings to send messages"))
+            }
+            return Result.success(
+                LlmEndpointTarget(
+                    completionsUrl = "https://openrouter.ai/api/v1/chat/completions",
+                    apiKey = apiKey,
+                    isOpenRouter = true,
+                    providerName = "OpenRouter",
+                ),
+            )
+        }
+        val provider = vaultRepository.getCustomLlmProvidersOnce()
+            .firstOrNull { it.id == cleanProvider }
+            ?: return Result.failure(IllegalStateException("Custom provider not found. Switch models or re-add provider."))
+        if (!provider.isEnabled) {
+            return Result.failure(IllegalStateException("${provider.name} is disabled in Settings"))
+        }
+        val base = InlineMediaManager.validateRemoteNetworkUrl(
+            provider.normalizedBaseUrl(),
+            allowHttpLocalhost = true,
+        ).getOrElse { return Result.failure(it) }
+        val url = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+        val vaultKeys = vaultRepository.getVaultApiKeysOnce()
+        val key = provider.resolveApiKey(vaultKeys)
+        return Result.success(
+            LlmEndpointTarget(
+                completionsUrl = url,
+                apiKey = key,
+                isOpenRouter = false,
+                providerName = provider.name,
+            ),
+        )
+    }
+
     fun sendMessage(overrideText: String? = null) {
         val text = (overrideText ?: composerText.value).trim()
         val attachmentsToSend = if (overrideText == null) stagedAttachments.value else emptyList()
         if ((text.isEmpty() && attachmentsToSend.isEmpty()) || streamingState.value.isStreaming) return
 
         viewModelScope.launch {
-            val apiKey = preferencesRepository.getDecryptedApiKey()
-            if (apiKey.isBlank()) {
-                showSnackbar("Add your OpenRouter API key in Settings to send messages")
+            val existingConv = activeConversationId.value?.let { vaultRepository.getConversation(it) }
+            val activeProviderId = existingConv?.providerId ?: draftConfig.value.providerId
+            val endpoint = resolveEndpointForConversation(activeProviderId).getOrElse { err ->
+                showSnackbar(err.message ?: "Configure an API key in Settings to send messages")
                 return@launch
             }
 
@@ -613,24 +790,21 @@ class ChatViewModel(
                 composerText.value = ""
                 stagedAttachments.value = emptyList()
             }
-            launchCompletionStream(apiKey = apiKey, conversation = conv)
+            launchCompletionStream(endpoint = endpoint, conversation = conv)
         }
     }
 
     fun regenerateAssistantMessage(message: ChatMessage) {
         if (streamingState.value.isStreaming) return
         viewModelScope.launch {
-            val apiKey = preferencesRepository.getDecryptedApiKey()
-            if (apiKey.isBlank()) {
-                showSnackbar("Add your OpenRouter API key first")
+            val conv = vaultRepository.getConversation(message.conversationId) ?: return@launch
+            val endpoint = resolveEndpointForConversation(conv.providerId).getOrElse { err ->
+                showSnackbar(err.message ?: "Add your API key first")
                 return@launch
             }
-            val conv = vaultRepository.getConversation(message.conversationId) ?: return@launch
-            // Keep this message in place so previous regenerations remain swipeable (< 1 / N >),
-            // and prune any later turns that depended on the old branch.
             vaultRepository.deleteMessagesAfter(conv.id, message.createdAt)
             launchCompletionStream(
-                apiKey = apiKey,
+                endpoint = endpoint,
                 conversation = conv,
                 replaceSwipeTargetMessage = message,
             )
@@ -686,14 +860,13 @@ class ChatViewModel(
         viewModelScope.launch {
             vaultRepository.saveMessage(message.copy(content = clean))
             if (reRunIfUser && message.role == "user") {
-                val apiKey = preferencesRepository.getDecryptedApiKey()
-                if (apiKey.isBlank()) {
+                val conv = vaultRepository.getConversation(message.conversationId) ?: return@launch
+                val endpoint = resolveEndpointForConversation(conv.providerId).getOrElse {
                     showSnackbar("Message updated (add API key to regenerate)")
                     return@launch
                 }
-                val conv = vaultRepository.getConversation(message.conversationId) ?: return@launch
                 vaultRepository.deleteMessagesAfter(conv.id, message.createdAt)
-                launchCompletionStream(apiKey = apiKey, conversation = conv)
+                launchCompletionStream(endpoint = endpoint, conversation = conv)
             } else {
                 showSnackbar("Message updated")
             }
@@ -709,6 +882,12 @@ class ChatViewModel(
 
     fun stopStreaming() {
         val current = streamingState.value
+        pendingMcpDecision?.complete(null)
+        pendingMcpDecision = null
+        pendingMcpConfirmation.value = null
+        activeMcpCallJob?.cancel()
+        activeMcpCallJob = null
+        activeMcpExecution.value = null
         activeStreamJob?.cancel()
         activeStreamJob = null
         if (current.isStreaming && (current.content.isNotBlank() || current.reasoningText.isNotBlank())) {
@@ -734,20 +913,141 @@ class ChatViewModel(
         streamingState.value = StreamingUiState()
     }
 
+    fun confirmPendingMcpTool(scope: McpTrustScope = McpTrustScope.ONCE) {
+        pendingMcpDecision?.complete(scope)
+        pendingMcpDecision = null
+        pendingMcpConfirmation.value = null
+    }
+
+    fun cancelPendingMcpTool() {
+        pendingMcpDecision?.complete(null)
+        pendingMcpDecision = null
+        pendingMcpConfirmation.value = null
+        showSnackbar("Tool call cancelled")
+    }
+
+    fun cancelActiveMcpExecution() {
+        activeMcpCallJob?.cancel()
+        activeMcpCallJob = null
+        activeMcpExecution.value = null
+        showSnackbar("Cancelled running tool")
+    }
+
+    /**
+     * Re-runs a failed MCP or Async REST Media tool message directly from its collapsible activity card,
+     * updates the tool message with fresh output/media, and resumes the assistant turn.
+     */
+    fun retryFailedToolMessage(message: ChatMessage) {
+        if (streamingState.value.isStreaming) return
+        val meta = message.toolMeta ?: run {
+            showSnackbar("No retry metadata available for this tool call")
+            return
+        }
+        viewModelScope.launch {
+            val conv = vaultRepository.getConversation(message.conversationId) ?: return@launch
+            val endpoint = resolveEndpointForConversation(conv.providerId).getOrElse { err ->
+                showSnackbar(err.message ?: "Configure your API key before retrying")
+                return@launch
+            }
+            val vaultKeys = vaultRepository.getVaultApiKeysOnce()
+            val startedAt = System.currentTimeMillis()
+            val outcome = when (meta.sourceKind) {
+                "rest_media" -> {
+                    val connector = vaultRepository.getRestMediaConnectorsOnce()
+                        .firstOrNull { it.id == meta.serverId }
+                    if (connector == null) {
+                        ToolCallOutcome("Connector '${meta.serverName}' no longer exists.", emptyList(), isError = true, durationMs = 1L)
+                    } else {
+                        executeRestMediaConnectorTool(
+                            callId = message.toolCallId.ifBlank { UUID.randomUUID().toString() },
+                            connector = connector,
+                            argumentsJson = meta.argumentsJson,
+                            vaultKeys = vaultKeys,
+                            skipConfirmation = true,
+                        )
+                    }
+                }
+                "mcp" -> {
+                    val server = vaultRepository.getMcpServersOnce().firstOrNull { it.id == meta.serverId }
+                    val tool = server?.tools?.firstOrNull { it.name == meta.toolName }
+                    if (server == null || tool == null) {
+                        ToolCallOutcome("MCP tool '${meta.toolName}' is unavailable on ${meta.serverName}.", emptyList(), isError = true, durationMs = 1L)
+                    } else {
+                        executeMcpServerTool(
+                            callId = message.toolCallId.ifBlank { UUID.randomUUID().toString() },
+                            server = server,
+                            tool = tool,
+                            argumentsJson = meta.argumentsJson,
+                            vaultKeys = vaultKeys,
+                            skipConfirmation = true,
+                        )
+                    }
+                }
+                else -> {
+                    val url = runCatching { JSONObject(meta.argumentsJson).optString("url") }.getOrDefault("")
+                    if (url.isBlank()) {
+                        ToolCallOutcome("Error: Missing url parameter.", emptyList(), isError = true, durationMs = 1L)
+                    } else {
+                        liveWebFetcher.fetchPage(url).fold(
+                            onSuccess = { p ->
+                                ToolCallOutcome("Title: ${p.title}\nURL: ${p.url}\n\n${p.readableText}", emptyList(), isError = false, durationMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L))
+                            },
+                            onFailure = { e ->
+                                ToolCallOutcome("Error fetching webpage: ${e.message}", emptyList(), isError = true, durationMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L))
+                            },
+                        )
+                    }
+                }
+            }
+
+            // Auto-cache & archive any newly generated media from retry
+            val cachedMedia = outcome.mediaAssets.map { inlineMediaManager.autoCacheAssetLocally(it) }
+            cachedMedia.forEach { asset ->
+                archiveInlineAssetAsCreation(
+                    asset = asset,
+                    prompt = extractPromptHintFromArgs(meta.argumentsJson),
+                    sourceLabel = "${meta.serverName} • ${meta.toolName}",
+                    conversationId = conv.id,
+                )
+            }
+
+            val updatedToolMsg = message.copy(
+                content = "[Tool: ${meta.serverName} • ${meta.toolName}]\n${outcome.output}",
+                mediaAssets = cachedMedia,
+                toolMeta = meta.copy(durationMs = outcome.durationMs, isError = outcome.isError),
+            )
+            vaultRepository.saveMessage(updatedToolMsg)
+            vaultRepository.deleteMessagesAfter(conv.id, message.createdAt)
+            launchCompletionStream(endpoint = endpoint, conversation = conv)
+        }
+    }
+
+    private data class ToolCallOutcome(
+        val output: String,
+        val mediaAssets: List<InlineMediaAsset>,
+        val isError: Boolean,
+        val durationMs: Long,
+    )
+
     private fun launchCompletionStream(
-        apiKey: String,
+        endpoint: LlmEndpointTarget,
         conversation: Conversation,
-        maxToolDepth: Int = 3,
+        maxToolDepth: Int = 5,
         replaceSwipeTargetMessage: ChatMessage? = null,
     ) {
         activeStreamJob?.cancel()
         activeStreamJob = viewModelScope.launch {
             val prefs = preferencesState.value
-            val modelInfo = vaultRepository.getModelById(conversation.modelId)
+            val customProviderModels = vaultRepository.getCustomLlmProvidersOnce().flatMap { it.models }
+            val modelInfo = customProviderModels.firstOrNull {
+                it.id == conversation.modelId && it.providerId == conversation.providerId
+            } ?: vaultRepository.getModelById(conversation.modelId)
             val supportsTools = modelInfo?.supportsTools ?: true
+            val supportsImageOutput = modelInfo?.supportsImageOutput ?: false
             val clockSnapshot = liveClockProvider.refreshNow()
 
             val initialStatus = when {
+                !endpoint.isOpenRouter -> "Connecting to ${endpoint.providerName}…"
                 !conversation.webSearchEnabled -> "Connecting to OpenRouter…"
                 conversation.webSearchMode == WebSearchMode.ALWAYS_ON_PLUGIN || !supportsTools ->
                     "Searching live web & generating…"
@@ -772,17 +1072,80 @@ class ChatViewModel(
             } else {
                 emptyList()
             }
-            val enabledServers = vaultRepository.getMcpServersOnce()
-                .filter { it.isEnabled && it.id in conversation.enabledMcpServerIds && it.tools.isNotEmpty() }
+            val vaultKeys = vaultRepository.getVaultApiKeysOnce()
+            val allServers = vaultRepository.getMcpServersOnce()
+            val toolsActive = conversation.mcpToolsEnabled || conversation.enabledMcpServerIds.isNotEmpty()
+            val candidateServers = when {
+                conversation.mcpToolsEnabled -> allServers.filter { it.isEnabled }
+                conversation.enabledMcpServerIds.isNotEmpty() ->
+                    allServers.filter { it.isEnabled && it.id in conversation.enabledMcpServerIds }
+                else -> emptyList()
+            }
+            // Auto-discover tools once if a globally enabled server has never been synced yet
+            val resolvedServers = candidateServers.map { srv ->
+                if (srv.tools.isNotEmpty()) {
+                    srv
+                } else {
+                    streamingState.value = streamingState.value.copy(
+                        statusNote = "Syncing tools from ${srv.name}…",
+                    )
+                    mcpClient.discoverTools(srv, vaultKeys).fold(
+                        onSuccess = { discovered ->
+                            val updated = srv.copy(tools = discovered, lastSyncedAt = System.currentTimeMillis())
+                            vaultRepository.upsertMcpServer(updated)
+                            updated
+                        },
+                        onFailure = { srv },
+                    )
+                }
+            }.filter { it.enabledTools().isNotEmpty() }
+
             val mcpToolLookup = LinkedHashMap<String, Pair<McpServerConfig, McpToolDef>>()
+            val restMediaLookup = LinkedHashMap<String, RestMediaConnector>()
             val mcpWireTools = buildList {
-                for (server in enabledServers) {
-                    for (tool in server.tools) {
+                for (server in resolvedServers) {
+                    for (tool in server.enabledTools()) {
                         val wireName = mcpClient.makeWireToolName(server.id, tool.name)
                         mcpToolLookup[wireName] = server to tool
                         add(wireName to tool)
                     }
                 }
+                // Dual-mode Async REST Media Connectors exposed as callable chat tools!
+                if (toolsActive) {
+                    val enabledConnectors = vaultRepository.getRestMediaConnectorsOnce()
+                        .filter { it.isEnabled && it.exposeAsChatTool }
+                    for (connector in enabledConnectors) {
+                        val wireName = connector.wireToolName()
+                        restMediaLookup[wireName] = connector
+                        add(wireName to buildRestConnectorToolDef(connector))
+                    }
+                }
+            }
+
+            val accumulatedTurnMedia = mutableListOf<InlineMediaAsset>()
+            val seenMediaKeys = LinkedHashSet<String>()
+
+            suspend fun collectAndArchiveMedia(
+                assets: List<InlineMediaAsset>,
+                promptHint: String,
+                sourceLabel: String,
+            ): List<InlineMediaAsset> {
+                val cachedList = mutableListOf<InlineMediaAsset>()
+                for (rawAsset in assets) {
+                    val cached = inlineMediaManager.autoCacheAssetLocally(rawAsset)
+                    cachedList.add(cached)
+                    val key = cached.localFilePath.ifBlank { cached.url }
+                    if (key.isNotBlank() && seenMediaKeys.add(key)) {
+                        accumulatedTurnMedia.add(cached)
+                        archiveInlineAssetAsCreation(
+                            asset = cached,
+                            prompt = promptHint,
+                            sourceLabel = sourceLabel.ifBlank { cached.sourceToolName },
+                            conversationId = conversation.id,
+                        )
+                    }
+                }
+                return cachedList
             }
 
             try {
@@ -794,6 +1157,7 @@ class ChatViewModel(
                     } else {
                         rawHistory
                     }
+                    val lastUserPrompt = history.lastOrNull { it.role == "user" }?.content.orEmpty()
                     val resolvedPersona = if (activePersona != null || extraLoreEntries.isNotEmpty()) {
                         personaCardEngine.buildResolvedPrompt(
                             persona = activePersona,
@@ -813,10 +1177,11 @@ class ChatViewModel(
                     var finalResult: OpenRouterStreamEvent.Completed? = null
 
                     streamClient.streamChatCompletion(
-                        apiKey = apiKey,
+                        apiKey = endpoint.apiKey,
                         conversation = conversation,
                         history = history,
                         modelSupportsTools = supportsTools,
+                        modelSupportsImageOutput = supportsImageOutput,
                         clockSnapshot = clockSnapshot,
                         use24HourClock = prefs.use24HourClock,
                         projectInstructions = folderInstructions,
@@ -824,6 +1189,7 @@ class ChatViewModel(
                         postHistoryInstructions = resolvedPersona?.postHistoryInstructions.orEmpty(),
                         mcpWireTools = mcpWireTools,
                         includeLocalWebFetchTool = true,
+                        endpointOverride = endpoint,
                     ).collect { event ->
                         when (event) {
                             is OpenRouterStreamEvent.ContentDelta -> {
@@ -862,6 +1228,14 @@ class ChatViewModel(
                             is OpenRouterStreamEvent.CitationsUpdated -> {
                                 streamingState.value = streamingState.value.copy(citations = event.citations)
                             }
+                            is OpenRouterStreamEvent.ImagesReceived -> {
+                                streamingState.value = streamingState.value.copy(statusNote = "Caching generated image…")
+                                collectAndArchiveMedia(
+                                    assets = event.assets,
+                                    promptHint = lastUserPrompt,
+                                    sourceLabel = "${endpoint.providerName} • ${conversation.modelId.substringAfterLast('/')}",
+                                )
+                            }
                             is OpenRouterStreamEvent.ToolCallsRequested -> {
                                 pendingToolCalls = event.calls to event.rawToolCallsJson
                             }
@@ -876,7 +1250,6 @@ class ChatViewModel(
                     val callsPair = pendingToolCalls
                     if (callsPair != null && depth < maxToolDepth) {
                         val (calls, rawJson) = callsPair
-                        // Persist intermediate assistant message WITH intact reasoning_details for lossless replay!
                         val assistantToolMsg = ChatMessage(
                             id = UUID.randomUUID().toString(),
                             conversationId = conversation.id,
@@ -892,31 +1265,52 @@ class ChatViewModel(
                         )
                         vaultRepository.saveMessage(assistantToolMsg)
 
-                        // Execute local web fetch or remote MCP JSON-RPC tools
+                        // Execute local web fetch, Streamable HTTP MCP tools, or Async REST Media Connectors
                         for (call in calls) {
                             val mcpEntry = mcpToolLookup[call.name]
-                            val toolLabel = if (mcpEntry != null) {
-                                "${mcpEntry.first.name} • ${mcpEntry.second.name}"
-                            } else {
-                                call.name
+                            val restConnector = restMediaLookup[call.name]
+                            val (serverName, serverId, displayToolName, sourceKind) = when {
+                                mcpEntry != null -> Tuple4(mcpEntry.first.name, mcpEntry.first.id, mcpEntry.second.name, "mcp")
+                                restConnector != null -> Tuple4(restConnector.name, restConnector.id, "generate_${restConnector.mediaKind.name.lowercase()}", "rest_media")
+                                else -> Tuple4("Local", "", call.name, "local")
                             }
+                            val toolLabel = if (serverId.isNotBlank()) "$serverName • $displayToolName" else displayToolName
                             streamingState.value = streamingState.value.copy(
-                                statusNote = "Running $toolLabel…",
+                                statusNote = "Preparing $toolLabel…",
                                 activeToolName = toolLabel,
                             )
-                            val toolOutput = executeLocalToolCall(call, mcpToolLookup)
+                            val outcome = executeUnifiedToolCall(
+                                call = call,
+                                mcpToolLookup = mcpToolLookup,
+                                restMediaLookup = restMediaLookup,
+                                vaultKeys = vaultKeys,
+                            )
+                            val cachedToolMedia = collectAndArchiveMedia(
+                                assets = outcome.mediaAssets,
+                                promptHint = extractPromptHintFromArgs(call.argumentsJson).ifBlank { lastUserPrompt },
+                                sourceLabel = toolLabel,
+                            )
                             val toolMsg = ChatMessage(
                                 id = UUID.randomUUID().toString(),
                                 conversationId = conversation.id,
                                 role = "tool",
-                                content = "[Tool: $toolLabel]\n$toolOutput",
+                                content = "[Tool: $toolLabel]\n${outcome.output}",
+                                mediaAssets = cachedToolMedia,
                                 toolCallId = call.id,
+                                toolMeta = ToolExecutionMeta(
+                                    toolName = displayToolName,
+                                    serverName = serverName,
+                                    serverId = serverId,
+                                    sourceKind = sourceKind,
+                                    argumentsJson = call.argumentsJson,
+                                    durationMs = outcome.durationMs,
+                                    isError = outcome.isError,
+                                ),
                                 createdAt = System.currentTimeMillis(),
                             )
                             vaultRepository.saveMessage(toolMsg)
                         }
 
-                        // Reset visible streaming buffer for follow-up synthesis turn
                         streamingState.value = StreamingUiState(
                             isStreaming = true,
                             statusNote = "Synthesizing tool results…",
@@ -933,13 +1327,29 @@ class ChatViewModel(
                                 (System.currentTimeMillis() - streamingState.value.thinkingStartedAtMs).coerceAtLeast(100L)
                             } else 0L
 
+                        if (completed.generatedImages.isNotEmpty()) {
+                            collectAndArchiveMedia(
+                                assets = completed.generatedImages,
+                                promptHint = lastUserPrompt,
+                                sourceLabel = "${endpoint.providerName} • ${conversation.modelId.substringAfterLast('/')}",
+                            )
+                        }
+
                         val finalContent = completed.fullContent.ifBlank {
-                            if (completed.fullReasoning.isNotBlank() || completed.reasoningDetailsJson.isNotBlank()) {
-                                "(Model returned reasoning without final text)"
-                            } else {
-                                "(Empty response)"
+                            when {
+                                accumulatedTurnMedia.isNotEmpty() -> "Generated ${accumulatedTurnMedia.size} media creation(s) and cached locally in Media Studio."
+                                completed.fullReasoning.isNotBlank() || completed.reasoningDetailsJson.isNotBlank() ->
+                                    "(Model returned reasoning without final text)"
+                                else -> "(Empty response)"
                             }
                         }
+                        collectAndArchiveMedia(
+                            assets = InlineMediaManager.extractMediaUrlsFromText(finalContent),
+                            promptHint = lastUserPrompt,
+                            sourceLabel = "${endpoint.providerName} • ${conversation.modelId.substringAfterLast('/')}",
+                        )
+                        val finalMedia = accumulatedTurnMedia.toList()
+
                         val newSwipe = MessageSwipe(
                             content = finalContent,
                             reasoningContent = completed.fullReasoning,
@@ -975,6 +1385,7 @@ class ChatViewModel(
                                 reasoningDetailsJson = newSwipe.reasoningDetailsJson,
                                 thinkingDurationMs = newSwipe.thinkingDurationMs,
                                 citations = newSwipe.citations,
+                                mediaAssets = finalMedia,
                                 modelUsed = newSwipe.modelUsed,
                                 promptTokens = newSwipe.promptTokens,
                                 completionTokens = newSwipe.completionTokens,
@@ -991,6 +1402,7 @@ class ChatViewModel(
                                 reasoningDetailsJson = newSwipe.reasoningDetailsJson,
                                 thinkingDurationMs = newSwipe.thinkingDurationMs,
                                 citations = newSwipe.citations,
+                                mediaAssets = finalMedia,
                                 modelUsed = newSwipe.modelUsed,
                                 promptTokens = newSwipe.promptTokens,
                                 completionTokens = newSwipe.completionTokens,
@@ -1001,8 +1413,9 @@ class ChatViewModel(
                         }
                         vaultRepository.saveMessage(savedAssistant)
                         openRouterAlert.value = null
-                        // Confirmed cadence: auto-refresh live OpenRouter spend & credits after every completed reply
-                        viewModelScope.launch { refreshCreditBalance(silent = true) }
+                        if (endpoint.isOpenRouter) {
+                            viewModelScope.launch { refreshCreditBalance(silent = true) }
+                        }
                         if (autoSpeakNextResponse) {
                             autoSpeakNextResponse = false
                             voiceEngineManager.speakText(savedAssistant.id, savedAssistant.content)
@@ -1024,40 +1437,367 @@ class ChatViewModel(
                 autoSpeakNextResponse = false
                 showSnackbar(e.message ?: "Request failed")
             } finally {
+                pendingMcpDecision?.complete(null)
+                pendingMcpDecision = null
+                pendingMcpConfirmation.value = null
+                activeMcpCallJob = null
+                activeMcpExecution.value = null
                 streamingState.value = StreamingUiState()
             }
         }
     }
 
-    private suspend fun executeLocalToolCall(
+    private fun buildRestConnectorToolDef(connector: RestMediaConnector): McpToolDef {
+        val kindDesc = when (connector.mediaKind) {
+            RestMediaKind.IMAGE -> "images"
+            RestMediaKind.VIDEO -> "videos"
+            RestMediaKind.BOTH -> "images or videos"
+        }
+        val schema = """{
+  "type": "object",
+  "properties": {
+    "prompt": { "type": "string", "description": "Detailed visual prompt to generate." },
+    "negative_prompt": { "type": "string", "description": "Optional elements to avoid." },
+    "model": { "type": "string", "description": "Optional model or checkpoint ID override." },
+    "width": { "type": "integer", "description": "Output width in pixels (default 1024)." },
+    "height": { "type": "integer", "description": "Output height in pixels (default 1024)." },
+    "image_url": { "type": "string", "description": "Optional reference/input image URL for img2img or img2vid." },
+    "duration": { "type": "integer", "description": "Optional video duration in seconds (default 5)." }
+  },
+  "required": ["prompt"]
+}"""
+        return McpToolDef(
+            name = connector.wireToolName(),
+            description = "Generate $kindDesc using user-configured media connector '${connector.name}'. Automatically polls async jobs and caches outputs locally.",
+            inputSchemaJson = schema,
+        )
+    }
+
+    private fun extractPromptHintFromArgs(argumentsJson: String): String {
+        return runCatching {
+            val obj = JSONObject(argumentsJson)
+            obj.optString("prompt").ifBlank { obj.optString("text") }.ifBlank { obj.optString("input") }.trim()
+        }.getOrDefault("")
+    }
+
+    private suspend fun executeUnifiedToolCall(
         call: ToolCallPayload,
         mcpToolLookup: Map<String, Pair<McpServerConfig, McpToolDef>>,
-    ): String {
+        restMediaLookup: Map<String, RestMediaConnector>,
+        vaultKeys: List<VaultApiKey>,
+    ): ToolCallOutcome {
         val mcpTarget = mcpToolLookup[call.name]
         if (mcpTarget != null) {
-            val (server, tool) = mcpTarget
-            return mcpClient.callTool(server, tool.name, call.argumentsJson).fold(
-                onSuccess = { it },
-                onFailure = { err -> "MCP tool error: ${err.message ?: "Unable to reach server"}" },
+            return executeMcpServerTool(
+                callId = call.id,
+                server = mcpTarget.first,
+                tool = mcpTarget.second,
+                argumentsJson = call.argumentsJson,
+                vaultKeys = vaultKeys,
+                skipConfirmation = false,
             )
         }
+        val restConnector = restMediaLookup[call.name]
+        if (restConnector != null) {
+            return executeRestMediaConnectorTool(
+                callId = call.id,
+                connector = restConnector,
+                argumentsJson = call.argumentsJson,
+                vaultKeys = vaultKeys,
+                skipConfirmation = false,
+            )
+        }
+        val started = System.currentTimeMillis()
         return when (call.name) {
             "fetch_webpage" -> {
                 val url = runCatching { JSONObject(call.argumentsJson).optString("url") }.getOrDefault("")
                 if (url.isBlank()) {
-                    "Error: Missing url parameter."
+                    ToolCallOutcome("Error: Missing url parameter.", emptyList(), isError = true, durationMs = 1L)
                 } else {
                     liveWebFetcher.fetchPage(url).fold(
                         onSuccess = { page ->
-                            "Title: ${page.title}\nURL: ${page.url}\n\n${page.readableText}"
+                            ToolCallOutcome(
+                                output = "Title: ${page.title}\nURL: ${page.url}\n\n${page.readableText}",
+                                mediaAssets = emptyList(),
+                                isError = false,
+                                durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
+                            )
                         },
                         onFailure = { err ->
-                            "Error fetching webpage: ${err.message ?: "Unable to connect"}"
+                            ToolCallOutcome(
+                                output = "Error fetching webpage: ${err.message ?: "Unable to connect"}",
+                                mediaAssets = emptyList(),
+                                isError = true,
+                                durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
+                            )
                         },
                     )
                 }
             }
-            else -> "Tool '${call.name}' is not registered locally."
+            else -> ToolCallOutcome(
+                output = "Tool '${call.name}' is not registered locally.",
+                mediaAssets = emptyList(),
+                isError = true,
+                durationMs = 1L,
+            )
+        }
+    }
+
+    private suspend fun executeMcpServerTool(
+        callId: String,
+        server: McpServerConfig,
+        tool: McpToolDef,
+        argumentsJson: String,
+        vaultKeys: List<VaultApiKey>,
+        skipConfirmation: Boolean,
+    ): ToolCallOutcome {
+        val sessionKey = "mcp::${server.id}::${tool.name}"
+        val alreadyTrusted = skipConfirmation ||
+            tool.name in server.alwaysAllowedToolNames ||
+            sessionKey in sessionApprovedTools
+
+        if (!alreadyTrusted) {
+            val confirmation = mcpClient.evaluateToolCostGate(
+                callId = callId,
+                server = server,
+                tool = tool,
+                argumentsJson = argumentsJson,
+            )
+            if (confirmation != null) {
+                streamingState.value = streamingState.value.copy(
+                    statusNote = "Awaiting confirmation for ${tool.name}…",
+                    activeToolName = "${server.name} • ${tool.name}",
+                )
+                val decision = CompletableDeferred<McpTrustScope?>()
+                pendingMcpDecision = decision
+                pendingMcpConfirmation.value = confirmation
+                val chosenScope = try {
+                    decision.await()
+                } finally {
+                    if (pendingMcpDecision === decision) pendingMcpDecision = null
+                    pendingMcpConfirmation.value = null
+                }
+                if (chosenScope == null) {
+                    return ToolCallOutcome(
+                        output = "Tool execution cancelled by user before running (${server.name} • ${tool.name}).",
+                        mediaAssets = emptyList(),
+                        isError = true,
+                        durationMs = 1L,
+                    )
+                }
+                when (chosenScope) {
+                    McpTrustScope.ONCE -> Unit
+                    McpTrustScope.SESSION -> sessionApprovedTools.add(sessionKey)
+                    McpTrustScope.ALWAYS -> {
+                        sessionApprovedTools.add(sessionKey)
+                        val latest = vaultRepository.getMcpServersOnce().firstOrNull { it.id == server.id } ?: server
+                        vaultRepository.upsertMcpServer(
+                            latest.copy(alwaysAllowedToolNames = latest.alwaysAllowedToolNames + tool.name),
+                        )
+                    }
+                }
+            }
+        }
+
+        val startedAt = System.currentTimeMillis()
+        activeMcpExecution.value = ActiveMcpToolExecution(
+            callId = callId,
+            serverName = server.name,
+            toolName = tool.name,
+            startedAtMillis = startedAt,
+            statusText = "Running ${tool.name} on ${server.name}…",
+        )
+        streamingState.value = streamingState.value.copy(
+            statusNote = "Running ${server.name} • ${tool.name}…",
+            activeToolName = "${server.name} • ${tool.name}",
+        )
+        return try {
+            coroutineScope {
+                val deferred = async {
+                    mcpClient.callTool(
+                        server = server,
+                        toolName = tool.name,
+                        argumentsJson = argumentsJson,
+                        vaultKeys = vaultKeys,
+                        onStatusUpdate = { status ->
+                            activeMcpExecution.value = activeMcpExecution.value?.copy(statusText = status)
+                            streamingState.value = streamingState.value.copy(statusNote = status)
+                        },
+                    )
+                }
+                activeMcpCallJob = deferred
+                val result = deferred.await()
+                val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                result.fold(
+                    onSuccess = { res ->
+                        ToolCallOutcome(
+                            output = res.textOutput,
+                            mediaAssets = res.mediaAssets,
+                            isError = res.isError,
+                            durationMs = elapsed,
+                        )
+                    },
+                    onFailure = { err ->
+                        ToolCallOutcome(
+                            output = "MCP tool error: ${err.message ?: "Unable to reach server"}",
+                            mediaAssets = emptyList(),
+                            isError = true,
+                            durationMs = elapsed,
+                        )
+                    },
+                )
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+            if (activeStreamJob?.isActive == true) {
+                ToolCallOutcome(
+                    output = "Tool execution cancelled by user while running (${server.name} • ${tool.name}).",
+                    mediaAssets = emptyList(),
+                    isError = true,
+                    durationMs = elapsed,
+                )
+            } else {
+                throw e
+            }
+        } finally {
+            activeMcpCallJob = null
+            activeMcpExecution.value = null
+        }
+    }
+
+    private suspend fun executeRestMediaConnectorTool(
+        callId: String,
+        connector: RestMediaConnector,
+        argumentsJson: String,
+        vaultKeys: List<VaultApiKey>,
+        skipConfirmation: Boolean,
+    ): ToolCallOutcome {
+        val sessionKey = "rest::${connector.id}"
+        val alreadyTrusted = skipConfirmation || connector.alwaysAllowInChat || sessionKey in sessionApprovedTools
+        if (!alreadyTrusted) {
+            val summary = runCatching {
+                val obj = JSONObject(argumentsJson)
+                obj.optString("prompt").take(140)
+            }.getOrDefault(argumentsJson.take(140))
+            val confirmation = PendingMcpToolConfirmation(
+                callId = callId,
+                serverId = connector.id,
+                serverName = connector.name,
+                toolName = "Generate ${connector.mediaKind.label}",
+                sourceKind = "rest_media",
+                argumentsSummary = summary,
+                rawArgumentsJson = argumentsJson,
+                reason = "Media generation connector (${connector.mediaKind.label}) may consume provider credits.",
+                estimatedCostHint = "Remote media job",
+            )
+            streamingState.value = streamingState.value.copy(
+                statusNote = "Awaiting confirmation for ${connector.name}…",
+                activeToolName = connector.name,
+            )
+            val decision = CompletableDeferred<McpTrustScope?>()
+            pendingMcpDecision = decision
+            pendingMcpConfirmation.value = confirmation
+            val chosenScope = try {
+                decision.await()
+            } finally {
+                if (pendingMcpDecision === decision) pendingMcpDecision = null
+                pendingMcpConfirmation.value = null
+            }
+            if (chosenScope == null) {
+                return ToolCallOutcome(
+                    output = "Media generation cancelled by user before running (${connector.name}).",
+                    mediaAssets = emptyList(),
+                    isError = true,
+                    durationMs = 1L,
+                )
+            }
+            when (chosenScope) {
+                McpTrustScope.ONCE -> Unit
+                McpTrustScope.SESSION -> sessionApprovedTools.add(sessionKey)
+                McpTrustScope.ALWAYS -> {
+                    sessionApprovedTools.add(sessionKey)
+                    val latest = vaultRepository.getRestMediaConnectorsOnce().firstOrNull { it.id == connector.id } ?: connector
+                    vaultRepository.upsertRestMediaConnector(latest.copy(alwaysAllowInChat = true))
+                }
+            }
+        }
+
+        val parsed = runCatching { JSONObject(argumentsJson) }.getOrNull() ?: JSONObject()
+        val params = RestMediaExecutionParams(
+            prompt = parsed.optString("prompt").trim(),
+            negativePrompt = parsed.optString("negative_prompt").trim(),
+            modelOverride = parsed.optString("model").trim(),
+            width = parsed.optInt("width", 1024).coerceIn(256, 4096),
+            height = parsed.optInt("height", 1024).coerceIn(256, 4096),
+            imageUrl = parsed.optString("image_url").trim(),
+            durationSeconds = parsed.optInt("duration", 5).coerceIn(1, 60),
+        )
+        if (params.prompt.isBlank()) {
+            return ToolCallOutcome("Error: Missing prompt for ${connector.name}.", emptyList(), isError = true, durationMs = 1L)
+        }
+
+        val startedAt = System.currentTimeMillis()
+        activeMcpExecution.value = ActiveMcpToolExecution(
+            callId = callId,
+            serverName = connector.name,
+            toolName = "Generate ${connector.mediaKind.label}",
+            startedAtMillis = startedAt,
+            statusText = "Submitting job to ${connector.name}…",
+        )
+        streamingState.value = streamingState.value.copy(
+            statusNote = "Submitting job to ${connector.name}…",
+            activeToolName = connector.name,
+        )
+        return try {
+            coroutineScope {
+                val deferred = async {
+                    restMediaClient.executeConnector(
+                        connector = connector,
+                        params = params,
+                        vaultKeys = vaultKeys,
+                        onStatusUpdate = { status ->
+                            activeMcpExecution.value = activeMcpExecution.value?.copy(statusText = status)
+                            streamingState.value = streamingState.value.copy(statusNote = status)
+                        },
+                    )
+                }
+                activeMcpCallJob = deferred
+                val result = deferred.await()
+                val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+                result.fold(
+                    onSuccess = { res ->
+                        ToolCallOutcome(
+                            output = res.textSummary,
+                            mediaAssets = res.mediaAssets,
+                            isError = false,
+                            durationMs = res.durationMs,
+                        )
+                    },
+                    onFailure = { err ->
+                        ToolCallOutcome(
+                            output = "${connector.name} error: ${err.message ?: "Request failed"}",
+                            mediaAssets = emptyList(),
+                            isError = true,
+                            durationMs = elapsed,
+                        )
+                    },
+                )
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+            if (activeStreamJob?.isActive == true) {
+                ToolCallOutcome(
+                    output = "Media job cancelled by user while running (${connector.name}).",
+                    mediaAssets = emptyList(),
+                    isError = true,
+                    durationMs = elapsed,
+                )
+            } else {
+                throw e
+            }
+        } finally {
+            activeMcpCallJob = null
+            activeMcpExecution.value = null
         }
     }
 
@@ -1689,6 +2429,7 @@ class ChatViewModel(
     fun wipeSensitiveMemoryState() {
         usageRepository.clearMemoryCache()
         gitHubRepository.clearMemoryCache()
+        sessionApprovedTools.clear()
         creditBalance.value = null
         openRouterAlert.value = null
         liveArtifactPreview.value = null
@@ -1923,7 +2664,53 @@ class ChatViewModel(
         }
     }
 
-    // --- Phase 3: MCP Tools Hub ---
+    // --- Universal Multi-Provider Vault Keys & Streamable HTTP MCP Hub ---
+
+    fun saveVaultApiKey(
+        id: String?,
+        label: String,
+        providerHint: String,
+        secretValue: String,
+        headerName: String = "Authorization",
+        useBearerPrefix: Boolean = true,
+    ) {
+        val cleanLabel = label.trim()
+        val cleanSecret = secretValue.trim()
+        if (cleanLabel.isEmpty()) {
+            showSnackbar("Enter a label for the API key")
+            return
+        }
+        if (cleanSecret.isEmpty() && id == null) {
+            showSnackbar("Enter a secret key or Bearer token")
+            return
+        }
+        viewModelScope.launch {
+            val existing = id?.let { kid -> vaultRepository.getVaultApiKeysOnce().firstOrNull { it.id == kid } }
+            val resolvedSecret = cleanSecret.ifBlank { existing?.secretValue.orEmpty() }
+            if (resolvedSecret.isBlank()) {
+                showSnackbar("API key cannot be empty")
+                return@launch
+            }
+            val key = VaultApiKey(
+                id = id ?: UUID.randomUUID().toString(),
+                label = cleanLabel,
+                providerHint = providerHint.trim(),
+                secretValue = resolvedSecret,
+                headerName = headerName.trim().ifBlank { "Authorization" },
+                useBearerPrefix = useBearerPrefix,
+                updatedAt = System.currentTimeMillis(),
+            )
+            vaultRepository.upsertVaultApiKey(key)
+            showSnackbar("Encrypted & saved vault key: $cleanLabel")
+        }
+    }
+
+    fun deleteVaultApiKey(keyId: String) {
+        viewModelScope.launch {
+            vaultRepository.deleteVaultApiKey(keyId)
+            showSnackbar("Vault key deleted")
+        }
+    }
 
     fun saveMcpServer(
         id: String?,
@@ -1931,6 +2718,8 @@ class ChatViewModel(
         endpointUrl: String,
         authHeaderName: String,
         authHeaderValue: String,
+        vaultKeyId: String? = null,
+        isEnabled: Boolean = true,
     ) {
         val cleanName = name.trim()
         if (cleanName.isEmpty()) {
@@ -1944,24 +2733,43 @@ class ChatViewModel(
         }
         viewModelScope.launch {
             val existing = id?.let { sid -> vaultRepository.getMcpServersOnce().firstOrNull { it.id == sid } }
+            val resolvedServerId = id ?: UUID.randomUUID().toString()
+            mcpClient.clearSessionForServer(resolvedServerId)
             val server = McpServerConfig(
-                id = id ?: UUID.randomUUID().toString(),
+                id = resolvedServerId,
                 name = cleanName,
                 endpointUrl = validated.getOrThrow(),
                 authHeaderName = authHeaderName.trim().ifBlank { "Authorization" },
                 authHeaderValue = authHeaderValue.trim(),
-                isEnabled = existing?.isEnabled ?: true,
+                vaultKeyId = vaultKeyId?.takeIf { it.isNotBlank() },
+                isEnabled = isEnabled,
                 tools = existing?.tools ?: emptyList(),
+                disabledToolNames = existing?.disabledToolNames ?: emptySet(),
+                alwaysAllowedToolNames = existing?.alwaysAllowedToolNames ?: emptySet(),
+                prompts = existing?.prompts ?: emptyList(),
+                lastLatencyMs = existing?.lastLatencyMs ?: -1L,
                 lastSyncedAt = existing?.lastSyncedAt ?: 0L,
             )
             vaultRepository.upsertMcpServer(server)
             showSnackbar("Saved MCP server: $cleanName")
-            syncMcpServerTools(server)
+            testMcpServerConnection(server)
+        }
+    }
+
+    fun toggleMcpServerGlobalEnabled(serverId: String) {
+        viewModelScope.launch {
+            val server = vaultRepository.getMcpServersOnce().firstOrNull { it.id == serverId } ?: return@launch
+            val nextEnabled = !server.isEnabled
+            vaultRepository.upsertMcpServer(server.copy(isEnabled = nextEnabled))
+            showSnackbar(
+                if (nextEnabled) "${server.name} enabled globally" else "${server.name} disabled globally",
+            )
         }
     }
 
     fun deleteMcpServer(serverId: String) {
         viewModelScope.launch {
+            mcpClient.clearSessionForServer(serverId)
             val conv = activeConversationId.value?.let { vaultRepository.getConversation(it) }
             if (conv != null && serverId in conv.enabledMcpServerIds) {
                 vaultRepository.updateConversation(
@@ -1969,28 +2777,146 @@ class ChatViewModel(
                 )
             }
             vaultRepository.deleteMcpServer(serverId)
+            mcpHealthByServerId.value = mcpHealthByServerId.value - serverId
             showSnackbar("MCP server removed")
         }
     }
 
     fun syncMcpServerTools(server: McpServerConfig) {
+        testMcpServerConnection(server)
+    }
+
+    fun testMcpServerConnection(server: McpServerConfig) {
         viewModelScope.launch {
+            testingMcpServerId.value = server.id
             isSyncingMcpServerId.value = server.id
-            mcpClient.discoverTools(server).fold(
-                onSuccess = { tools ->
-                    vaultRepository.upsertMcpServer(
-                        server.copy(
-                            tools = tools,
-                            lastSyncedAt = System.currentTimeMillis(),
-                        ),
-                    )
-                    showSnackbar("Synced ${tools.size} tool(s) from ${server.name}")
+            val vaultKeys = vaultRepository.getVaultApiKeysOnce()
+            val (health, tools, prompts) = mcpClient.testAndSyncServer(server, vaultKeys)
+            mcpHealthByServerId.value = mcpHealthByServerId.value + (server.id to health)
+            if (health.ok) {
+                val latest = vaultRepository.getMcpServersOnce().firstOrNull { it.id == server.id } ?: server
+                vaultRepository.upsertMcpServer(
+                    latest.copy(
+                        tools = tools,
+                        prompts = prompts,
+                        lastLatencyMs = health.latencyMs,
+                        lastSyncedAt = System.currentTimeMillis(),
+                    ),
+                )
+                showSnackbar("${server.name}: ${health.message}")
+            } else {
+                showSnackbar("${server.name} test failed: ${health.message}")
+            }
+            testingMcpServerId.value = null
+            isSyncingMcpServerId.value = null
+        }
+    }
+
+    fun toggleMcpToolEnabled(serverId: String, toolName: String) {
+        viewModelScope.launch {
+            val server = vaultRepository.getMcpServersOnce().firstOrNull { it.id == serverId } ?: return@launch
+            val nextDisabled = if (toolName in server.disabledToolNames) {
+                server.disabledToolNames - toolName
+            } else {
+                server.disabledToolNames + toolName
+            }
+            vaultRepository.upsertMcpServer(server.copy(disabledToolNames = nextDisabled))
+        }
+    }
+
+    fun revokeAlwaysAllowedMcpTool(serverId: String, toolName: String) {
+        viewModelScope.launch {
+            val server = vaultRepository.getMcpServersOnce().firstOrNull { it.id == serverId } ?: return@launch
+            sessionApprovedTools.remove("mcp::$serverId::$toolName")
+            vaultRepository.upsertMcpServer(
+                server.copy(alwaysAllowedToolNames = server.alwaysAllowedToolNames - toolName),
+            )
+            showSnackbar("Revoked Always-Allow for $toolName")
+        }
+    }
+
+    fun exportMcpServersJson(): String {
+        return mcpClient.exportServersToMcpJson(uiState.value.mcpServers)
+    }
+
+    fun importMcpServersJson(rawJson: String) {
+        viewModelScope.launch {
+            mcpClient.importServersFromMcpJson(rawJson).fold(
+                onSuccess = { servers ->
+                    if (servers.isEmpty()) {
+                        showSnackbar("No valid HTTPS MCP servers found in JSON")
+                        return@launch
+                    }
+                    servers.forEach { vaultRepository.upsertMcpServer(it) }
+                    showSnackbar("Imported ${servers.size} MCP server(s) (redacted keys ready to link)")
                 },
                 onFailure = { err ->
-                    showSnackbar("MCP sync failed: ${err.message ?: "Unreachable"}")
+                    showSnackbar("MCP import failed: ${err.message ?: "Invalid JSON"}")
                 },
             )
-            isSyncingMcpServerId.value = null
+        }
+    }
+
+    fun resolveMcpSlashPrompt(
+        server: McpServerConfig,
+        prompt: McpPromptDef,
+        arguments: Map<String, String>,
+    ) {
+        viewModelScope.launch {
+            val vaultKeys = vaultRepository.getVaultApiKeysOnce()
+            mcpClient.getPromptText(server, prompt.name, arguments, vaultKeys).fold(
+                onSuccess = { text ->
+                    if (text.isBlank()) {
+                        showSnackbar("MCP prompt '${prompt.name}' returned empty text")
+                    } else {
+                        composerText.value = text
+                        showSnackbar("Inserted MCP prompt /${prompt.name}")
+                    }
+                },
+                onFailure = { err ->
+                    showSnackbar("Could not load MCP prompt: ${err.message}")
+                },
+            )
+        }
+    }
+
+    /**
+     * One-tap per-chat MCP & Media Tools master toggle using all globally enabled servers & connectors.
+     */
+    fun toggleMcpToolsForActiveChat() {
+        viewModelScope.launch {
+            val currentId = activeConversationId.value
+            val enabledServers = vaultRepository.getMcpServersOnce().filter { it.isEnabled }
+            val enabledMediaTools = vaultRepository.getRestMediaConnectorsOnce().filter { it.isEnabled && it.exposeAsChatTool }
+            val totalSources = enabledServers.size + enabledMediaTools.size
+            if (currentId == null) {
+                val next = !draftConfig.value.mcpToolsEnabled
+                draftConfig.value = draftConfig.value.copy(mcpToolsEnabled = next)
+                showSnackbar(
+                    when {
+                        next && totalSources == 0 -> "Tools ON — enable an MCP server or Media Connector in Settings"
+                        next -> "Tools ON ($totalSources active source(s))"
+                        else -> "Tools OFF for this chat"
+                    },
+                )
+                return@launch
+            }
+            val conv = vaultRepository.getConversation(currentId) ?: return@launch
+            val currentlyActive = conv.mcpToolsEnabled || conv.enabledMcpServerIds.isNotEmpty()
+            val next = !currentlyActive
+            vaultRepository.updateConversation(
+                conv.copy(
+                    mcpToolsEnabled = next,
+                    enabledMcpServerIds = if (next) conv.enabledMcpServerIds else emptyList(),
+                ),
+            )
+            showSnackbar(
+                when {
+                    next && totalSources == 0 -> "Tools ON — enable an MCP server or Media Connector in Settings"
+                    next -> "Tools ON ($totalSources active source(s))"
+                    else -> "Tools OFF for this chat"
+                },
+            )
         }
     }
 
@@ -2005,6 +2931,612 @@ class ChatViewModel(
             vaultRepository.updateConversation(conv.copy(enabledMcpServerIds = nextIds))
             val enabledNow = serverId in nextIds
             showSnackbar(if (enabledNow) "MCP tools enabled for this chat" else "MCP tools disabled for this chat")
+        }
+    }
+
+    fun saveInlineMediaAsset(asset: InlineMediaAsset) {
+        if (asset.id in savingMediaIds.value) return
+        viewModelScope.launch {
+            savingMediaIds.value = savingMediaIds.value + asset.id
+            inlineMediaManager.saveToDeviceGallery(asset).fold(
+                onSuccess = { msg -> showSnackbar(msg) },
+                onFailure = { err -> showSnackbar("Save failed: ${err.message ?: "Unable to download"}") },
+            )
+            savingMediaIds.value = savingMediaIds.value - asset.id
+        }
+    }
+
+    // --- Universal Custom OpenAI-Compatible LLM Providers ---
+
+    fun saveCustomLlmProvider(
+        id: String?,
+        name: String,
+        baseUrl: String,
+        vaultKeyId: String?,
+        directApiKey: String,
+        isEnabled: Boolean = true,
+    ) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            showSnackbar("Enter a provider name")
+            return
+        }
+        val validated = InlineMediaManager.validateRemoteNetworkUrl(baseUrl, allowHttpLocalhost = true)
+        if (validated.isFailure) {
+            showSnackbar(validated.exceptionOrNull()?.message ?: "Invalid HTTPS base URL")
+            return
+        }
+        viewModelScope.launch {
+            val existing = id?.let { pid -> vaultRepository.getCustomLlmProvidersOnce().firstOrNull { it.id == pid } }
+            val resolvedId = id ?: UUID.randomUUID().toString()
+            val provider = CustomLlmProvider(
+                id = resolvedId,
+                name = cleanName,
+                baseUrl = validated.getOrThrow().trimEnd('/'),
+                vaultKeyId = vaultKeyId?.takeIf { it.isNotBlank() },
+                directApiKey = directApiKey.trim().ifBlank { existing?.directApiKey.orEmpty() },
+                isEnabled = isEnabled,
+                models = existing?.models ?: emptyList(),
+                lastSyncedAt = existing?.lastSyncedAt ?: 0L,
+            )
+            vaultRepository.upsertCustomLlmProvider(provider)
+            showSnackbar("Saved provider: $cleanName")
+            syncCustomLlmProviderModels(provider)
+        }
+    }
+
+    fun toggleCustomLlmProviderEnabled(providerId: String) {
+        viewModelScope.launch {
+            val provider = vaultRepository.getCustomLlmProvidersOnce().firstOrNull { it.id == providerId } ?: return@launch
+            val next = !provider.isEnabled
+            vaultRepository.upsertCustomLlmProvider(provider.copy(isEnabled = next))
+            showSnackbar(if (next) "${provider.name} enabled" else "${provider.name} disabled")
+        }
+    }
+
+    fun deleteCustomLlmProvider(providerId: String) {
+        viewModelScope.launch {
+            vaultRepository.deleteCustomLlmProvider(providerId)
+            showSnackbar("Custom provider deleted")
+        }
+    }
+
+    fun syncCustomLlmProviderModels(provider: CustomLlmProvider) {
+        viewModelScope.launch {
+            val vaultKeys = vaultRepository.getVaultApiKeysOnce()
+            restMediaClient.syncCustomProviderModels(provider, vaultKeys).fold(
+                onSuccess = { models ->
+                    val latest = vaultRepository.getCustomLlmProvidersOnce().firstOrNull { it.id == provider.id } ?: provider
+                    // Merge discovered models with any manually added ones
+                    val existingManual = latest.models.filter { m -> models.none { it.id == m.id } }
+                    vaultRepository.upsertCustomLlmProvider(
+                        latest.copy(
+                            models = models + existingManual,
+                            lastSyncedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                    showSnackbar("Synced ${models.size} model(s) from ${provider.name}")
+                },
+                onFailure = { err ->
+                    showSnackbar("${provider.name} sync failed (you can still add model IDs manually): ${err.message}")
+                },
+            )
+        }
+    }
+
+    fun addManualModelToCustomProvider(
+        providerId: String,
+        modelId: String,
+        displayName: String = "",
+        supportsImageOutput: Boolean = false,
+    ) {
+        val cleanId = modelId.trim()
+        if (cleanId.isEmpty()) return
+        viewModelScope.launch {
+            val provider = vaultRepository.getCustomLlmProvidersOnce().firstOrNull { it.id == providerId } ?: return@launch
+            val newModel = ModelInfo(
+                id = cleanId,
+                name = displayName.trim().ifBlank { cleanId.substringAfterLast('/') },
+                company = provider.name,
+                providerId = provider.id,
+                providerName = provider.name,
+                contextLength = 128_000,
+                supportsVision = true,
+                supportsTools = !supportsImageOutput,
+                supportsImageOutput = supportsImageOutput,
+            )
+            val merged = provider.models.filterNot { it.id == cleanId } + newModel
+            vaultRepository.upsertCustomLlmProvider(provider.copy(models = merged))
+            showSnackbar("Added ${newModel.name} to ${provider.name}")
+        }
+    }
+
+    // --- Universal Async REST Media Connectors ---
+
+    fun saveRestMediaConnector(connector: RestMediaConnector) {
+        val cleanName = connector.name.trim()
+        if (cleanName.isEmpty()) {
+            showSnackbar("Enter a connector name")
+            return
+        }
+        val validated = InlineMediaManager.validateRemoteNetworkUrl(connector.submitUrl, allowHttpLocalhost = true)
+        if (validated.isFailure) {
+            showSnackbar(validated.exceptionOrNull()?.message ?: "Invalid Submit HTTPS URL")
+            return
+        }
+        viewModelScope.launch {
+            val clean = connector.copy(
+                id = connector.id.ifBlank { UUID.randomUUID().toString() },
+                name = cleanName,
+                submitUrl = validated.getOrThrow(),
+                updatedAt = System.currentTimeMillis(),
+            )
+            vaultRepository.upsertRestMediaConnector(clean)
+            showSnackbar("Saved media connector: $cleanName")
+        }
+    }
+
+    fun toggleRestMediaConnectorEnabled(connectorId: String) {
+        viewModelScope.launch {
+            val c = vaultRepository.getRestMediaConnectorsOnce().firstOrNull { it.id == connectorId } ?: return@launch
+            vaultRepository.upsertRestMediaConnector(c.copy(isEnabled = !c.isEnabled, updatedAt = System.currentTimeMillis()))
+        }
+    }
+
+    fun toggleRestMediaExposeAsChatTool(connectorId: String) {
+        viewModelScope.launch {
+            val c = vaultRepository.getRestMediaConnectorsOnce().firstOrNull { it.id == connectorId } ?: return@launch
+            val next = !c.exposeAsChatTool
+            vaultRepository.upsertRestMediaConnector(c.copy(exposeAsChatTool = next, updatedAt = System.currentTimeMillis()))
+            showSnackbar(if (next) "${c.name} exposed as a Chat Tool" else "${c.name} set to Studio-only")
+        }
+    }
+
+    fun revokeRestConnectorAlwaysAllow(connectorId: String) {
+        viewModelScope.launch {
+            val c = vaultRepository.getRestMediaConnectorsOnce().firstOrNull { it.id == connectorId } ?: return@launch
+            sessionApprovedTools.remove("rest::$connectorId")
+            vaultRepository.upsertRestMediaConnector(c.copy(alwaysAllowInChat = false))
+            showSnackbar("Reset Always-Allow for ${c.name}")
+        }
+    }
+
+    fun deleteRestMediaConnector(connectorId: String) {
+        viewModelScope.launch {
+            vaultRepository.deleteRestMediaConnector(connectorId)
+            showSnackbar("Media connector removed")
+        }
+    }
+
+    // --- Media Creations Studio, Local Caching, Visual Editor & AI Remix ---
+
+    private suspend fun archiveInlineAssetAsCreation(
+        asset: InlineMediaAsset,
+        prompt: String,
+        sourceLabel: String,
+        conversationId: String? = null,
+        collectionTag: String = "Generated",
+        createdAt: Long = System.currentTimeMillis(),
+    ): MediaCreation {
+        val (w, h) = if (asset.kind == MediaAssetKind.IMAGE && asset.localFilePath.isNotBlank()) {
+            inlineMediaManager.probeImageDimensions(asset.localFilePath)
+        } else {
+            0 to 0
+        }
+        val cleanTitle = prompt.take(44).trim().ifBlank {
+            asset.title.substringBeforeLast('.').ifBlank {
+                if (asset.kind == MediaAssetKind.VIDEO) "Generated Video" else "Generated Image"
+            }
+        }
+        val creation = MediaCreation(
+            id = UUID.randomUUID().toString(),
+            kind = asset.kind,
+            title = cleanTitle,
+            prompt = prompt.trim(),
+            notes = "",
+            collectionTag = collectionTag,
+            isFavorite = false,
+            localFilePath = asset.localFilePath,
+            remoteUrl = asset.url,
+            mimeType = asset.mimeType,
+            sourceLabel = sourceLabel.ifBlank { "AetherRouter" },
+            sourceConversationId = conversationId,
+            width = w,
+            height = h,
+            createdAt = createdAt,
+            updatedAt = createdAt,
+        )
+        vaultRepository.upsertMediaCreation(creation)
+        return creation
+    }
+
+    fun runMediaGenerationFromStudio(
+        sourceMode: String, // "rest_connector" | "openai_compat" | "openrouter_image"
+        targetId: String,
+        modelId: String,
+        prompt: String,
+        negativePrompt: String = "",
+        width: Int = 1024,
+        height: Int = 1024,
+        imageUrl: String = "",
+        durationSeconds: Int = 5,
+    ) {
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isEmpty()) {
+            showSnackbar("Enter a prompt to generate media")
+            return
+        }
+        activeStudioMediaJob?.cancel()
+        val jobId = UUID.randomUUID().toString()
+        activeStudioMediaJob = viewModelScope.launch {
+            val vaultKeys = vaultRepository.getVaultApiKeysOnce()
+            try {
+                when (sourceMode) {
+                    "rest_connector" -> {
+                        val connector = vaultRepository.getRestMediaConnectorsOnce().firstOrNull { it.id == targetId }
+                            ?: throw IllegalStateException("Selected media connector not found")
+                        activeMediaGenJob.value = ActiveMediaGenerationJob(
+                            id = jobId,
+                            connectorName = connector.name,
+                            statusText = "Submitting to ${connector.name}…",
+                        )
+                        val res = restMediaClient.executeConnector(
+                            connector = connector,
+                            params = RestMediaExecutionParams(
+                                prompt = cleanPrompt,
+                                negativePrompt = negativePrompt.trim(),
+                                modelOverride = modelId.trim(),
+                                width = width,
+                                height = height,
+                                imageUrl = imageUrl.trim(),
+                                durationSeconds = durationSeconds,
+                            ),
+                            vaultKeys = vaultKeys,
+                            onStatusUpdate = { status ->
+                                activeMediaGenJob.value = activeMediaGenJob.value?.copy(statusText = status)
+                            },
+                        ).getOrThrow()
+                        if (res.mediaAssets.isEmpty()) {
+                            showSnackbar("${connector.name} completed, but no media URLs matched output path")
+                        } else {
+                            res.mediaAssets.forEach { asset ->
+                                archiveInlineAssetAsCreation(
+                                    asset = asset,
+                                    prompt = cleanPrompt,
+                                    sourceLabel = connector.name,
+                                )
+                            }
+                            showSnackbar("Saved ${res.mediaAssets.size} cached creation(s) from ${connector.name}")
+                        }
+                    }
+                    "openai_compat" -> {
+                        val provider = vaultRepository.getCustomLlmProvidersOnce().firstOrNull { it.id == targetId }
+                            ?: throw IllegalStateException("Selected custom provider not found")
+                        activeMediaGenJob.value = ActiveMediaGenerationJob(
+                            id = jobId,
+                            connectorName = provider.name,
+                            statusText = "Generating image via ${provider.name}…",
+                        )
+                        val assets = restMediaClient.generateOpenAiCompatibleImage(
+                            provider = provider,
+                            modelId = modelId.trim(),
+                            prompt = cleanPrompt,
+                            size = "${width}x${height}",
+                            vaultKeys = vaultKeys,
+                        ).getOrThrow()
+                        assets.forEach { asset ->
+                            archiveInlineAssetAsCreation(
+                                asset = asset,
+                                prompt = cleanPrompt,
+                                sourceLabel = "${provider.name} • ${modelId.ifBlank { "Image" }}",
+                            )
+                        }
+                        showSnackbar("Generated & cached ${assets.size} image(s) from ${provider.name}")
+                    }
+                    else -> {
+                        // OpenRouter native image output model
+                        val apiKey = preferencesRepository.getDecryptedApiKey()
+                        if (apiKey.isBlank()) throw IllegalStateException("Add your OpenRouter API key in Settings")
+                        val chosenModel = modelId.trim().ifBlank { "google/gemini-2.5-flash-image-preview" }
+                        activeMediaGenJob.value = ActiveMediaGenerationJob(
+                            id = jobId,
+                            connectorName = "OpenRouter",
+                            statusText = "Generating via ${chosenModel.substringAfterLast('/')}…",
+                        )
+                        val tempConv = Conversation(
+                            id = "studio_$jobId",
+                            title = "Studio Generation",
+                            modelId = chosenModel,
+                            webSearchEnabled = false,
+                        )
+                        val tempHistory = listOf(
+                            ChatMessage(
+                                id = UUID.randomUUID().toString(),
+                                conversationId = tempConv.id,
+                                role = "user",
+                                content = cleanPrompt,
+                            ),
+                        )
+                        val collected = mutableListOf<InlineMediaAsset>()
+                        streamClient.streamChatCompletion(
+                            apiKey = apiKey,
+                            conversation = tempConv,
+                            history = tempHistory,
+                            modelSupportsTools = false,
+                            modelSupportsImageOutput = true,
+                            clockSnapshot = liveClockProvider.refreshNow(),
+                            use24HourClock = preferencesState.value.use24HourClock,
+                            includeLocalWebFetchTool = false,
+                        ).collect { event ->
+                            when (event) {
+                                is OpenRouterStreamEvent.ImagesReceived -> collected.addAll(event.assets)
+                                is OpenRouterStreamEvent.Completed -> {
+                                    collected.addAll(event.generatedImages)
+                                    collected.addAll(InlineMediaManager.extractMediaUrlsFromText(event.fullContent))
+                                }
+                                else -> Unit
+                            }
+                        }
+                        val deduped = collected.distinctBy { it.localFilePath.ifBlank { it.url } }
+                        if (deduped.isEmpty()) {
+                            showSnackbar("Model responded without returning an image")
+                        } else {
+                            deduped.forEach { raw ->
+                                val cached = inlineMediaManager.autoCacheAssetLocally(raw)
+                                archiveInlineAssetAsCreation(
+                                    asset = cached,
+                                    prompt = cleanPrompt,
+                                    sourceLabel = "OpenRouter • ${chosenModel.substringAfterLast('/')}",
+                                )
+                            }
+                            showSnackbar("Generated & cached ${deduped.size} image(s) in Media Studio")
+                        }
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                showSnackbar("Media generation cancelled")
+                throw e
+            } catch (e: Exception) {
+                showSnackbar("Generation failed: ${e.message ?: "Request error"}")
+            } finally {
+                activeMediaGenJob.value = null
+                activeStudioMediaJob = null
+            }
+        }
+    }
+
+    fun cancelActiveMediaGeneration() {
+        activeStudioMediaJob?.cancel()
+        activeStudioMediaJob = null
+        activeMediaGenJob.value = null
+    }
+
+    fun importLocalCreationUri(uri: Uri) {
+        viewModelScope.launch {
+            inlineMediaManager.importLocalMediaUri(uri).fold(
+                onSuccess = { creation ->
+                    vaultRepository.upsertMediaCreation(creation)
+                    showSnackbar("Imported '${creation.title}' into Creations Studio")
+                },
+                onFailure = { err ->
+                    showSnackbar("Import failed: ${err.message ?: "Unsupported media"}")
+                },
+            )
+        }
+    }
+
+    fun updateMediaCreationMetadata(
+        creationId: String,
+        title: String,
+        prompt: String,
+        notes: String,
+        collectionTag: String,
+    ) {
+        viewModelScope.launch {
+            val current = vaultRepository.getMediaCreationById(creationId) ?: return@launch
+            vaultRepository.upsertMediaCreation(
+                current.copy(
+                    title = title.trim().ifBlank { current.title },
+                    prompt = prompt.trim(),
+                    notes = notes.trim(),
+                    collectionTag = collectionTag.trim().ifBlank { "Uncategorized" },
+                    updatedAt = System.currentTimeMillis(),
+                ),
+            )
+            showSnackbar("Updated creation details")
+        }
+    }
+
+    fun toggleMediaCreationFavorite(creationId: String) {
+        viewModelScope.launch {
+            val current = vaultRepository.getMediaCreationById(creationId) ?: return@launch
+            vaultRepository.upsertMediaCreation(
+                current.copy(isFavorite = !current.isFavorite, updatedAt = System.currentTimeMillis()),
+            )
+        }
+    }
+
+    fun deleteMediaCreation(creation: MediaCreation) {
+        viewModelScope.launch {
+            vaultRepository.deleteMediaCreation(creation.id)
+            if (creation.localFilePath.isNotBlank()) {
+                runCatching { java.io.File(creation.localFilePath).delete() }
+            }
+            showSnackbar("Deleted '${creation.title}'")
+        }
+    }
+
+    fun saveMediaCreationToGallery(creation: MediaCreation) {
+        saveInlineMediaAsset(
+            InlineMediaAsset(
+                id = creation.id,
+                url = creation.remoteUrl,
+                kind = creation.kind,
+                mimeType = creation.mimeType,
+                title = creation.title,
+                sourceToolName = creation.sourceLabel,
+                localFilePath = creation.localFilePath,
+            ),
+        )
+    }
+
+    fun shareMediaCreation(creation: MediaCreation, onReady: (Uri, String) -> Unit) {
+        viewModelScope.launch {
+            inlineMediaManager.prepareShareUri(creation).fold(
+                onSuccess = { (uri, mime) -> onReady(uri, mime) },
+                onFailure = { err -> showSnackbar("Share failed: ${err.message}") },
+            )
+        }
+    }
+
+    fun applyVisualEditToCreation(
+        creation: MediaCreation,
+        transform: ImageEditTransform,
+        alsoSaveToGallery: Boolean = false,
+        onComplete: (MediaCreation) -> Unit = {},
+    ) {
+        if (isVisualEditSaving.value) return
+        viewModelScope.launch {
+            isVisualEditSaving.value = true
+            inlineMediaManager.applyVisualEditAndSave(creation, transform).fold(
+                onSuccess = { edited ->
+                    vaultRepository.upsertMediaCreation(edited)
+                    if (alsoSaveToGallery) {
+                        saveMediaCreationToGallery(edited)
+                    } else {
+                        showSnackbar("Saved edited copy '${edited.title}'")
+                    }
+                    onComplete(edited)
+                },
+                onFailure = { err ->
+                    showSnackbar("Visual edit failed: ${err.message ?: "Unable to render"}")
+                },
+            )
+            isVisualEditSaving.value = false
+        }
+    }
+
+    fun runAiEditViaProvider(
+        creation: MediaCreation,
+        providerId: String,
+        modelId: String,
+        editPrompt: String,
+    ) {
+        val cleanPrompt = editPrompt.trim()
+        if (cleanPrompt.isEmpty()) {
+            showSnackbar("Describe the AI edit you want to apply")
+            return
+        }
+        activeStudioMediaJob?.cancel()
+        val jobId = UUID.randomUUID().toString()
+        activeStudioMediaJob = viewModelScope.launch {
+            try {
+                val provider = vaultRepository.getCustomLlmProvidersOnce().firstOrNull { it.id == providerId }
+                    ?: throw IllegalStateException("Select an OpenAI-compatible provider for direct AI image edits")
+                val sourceFile = if (creation.hasLocalCache) {
+                    java.io.File(creation.localFilePath)
+                } else {
+                    val cached = inlineMediaManager.autoCacheAssetLocally(
+                        InlineMediaAsset(
+                            id = creation.id,
+                            url = creation.remoteUrl,
+                            kind = MediaAssetKind.IMAGE,
+                            mimeType = creation.mimeType,
+                            title = creation.title,
+                        ),
+                    )
+                    java.io.File(cached.localFilePath).takeIf { it.exists() }
+                        ?: throw IllegalStateException("Could not cache image locally before AI edit")
+                }
+                activeMediaGenJob.value = ActiveMediaGenerationJob(
+                    id = jobId,
+                    connectorName = provider.name,
+                    statusText = "AI editing '${creation.title}' via ${provider.name}…",
+                )
+                val vaultKeys = vaultRepository.getVaultApiKeysOnce()
+                val assets = restMediaClient.editOpenAiCompatibleImage(
+                    provider = provider,
+                    modelId = modelId.trim(),
+                    sourceImageFile = sourceFile,
+                    prompt = cleanPrompt,
+                    vaultKeys = vaultKeys,
+                ).getOrThrow()
+                assets.forEach { asset ->
+                    archiveInlineAssetAsCreation(
+                        asset = asset,
+                        prompt = cleanPrompt,
+                        sourceLabel = "AI Edit • ${provider.name}",
+                        collectionTag = creation.collectionTag,
+                    )
+                }
+                showSnackbar("Created ${assets.size} AI-edited copy in Media Studio")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                showSnackbar("AI Edit failed: ${e.message ?: "Endpoint error"}")
+            } finally {
+                activeMediaGenJob.value = null
+                activeStudioMediaJob = null
+            }
+        }
+    }
+
+    /**
+     * One-tap handoff from Media Creations Studio to Chat for AI Edit or Animate to Video:
+     * stages the cached local image into the composer, enables Chat Tools (MCP + Media Connectors),
+     * and pre-fills an edit or animation prompt stub.
+     */
+    fun handoffCreationToChat(
+        creation: MediaCreation,
+        animateToVideo: Boolean,
+        onDone: () -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            val localPath = if (creation.hasLocalCache) {
+                creation.localFilePath
+            } else {
+                inlineMediaManager.autoCacheAssetLocally(
+                    InlineMediaAsset(
+                        id = creation.id,
+                        url = creation.remoteUrl,
+                        kind = creation.kind,
+                        mimeType = creation.mimeType,
+                        title = creation.title,
+                    ),
+                ).localFilePath
+            }
+            if (localPath.isNotBlank() && creation.kind == MediaAssetKind.IMAGE) {
+                val att = ChatAttachment(
+                    id = UUID.randomUUID().toString(),
+                    displayName = creation.title.take(40).ifBlank { "creation.png" },
+                    mimeType = creation.mimeType.ifBlank { "image/png" },
+                    kind = AttachmentKind.IMAGE,
+                    localFilePath = localPath,
+                    previewImagePath = localPath,
+                )
+                stagedAttachments.value = stagedAttachments.value + att
+            }
+            // Ensure MCP / Media Tools are enabled in the active chat so image/video tools are ready
+            val currentId = activeConversationId.value
+            if (currentId != null) {
+                vaultRepository.getConversation(currentId)?.let { conv ->
+                    if (!conv.mcpToolsEnabled) {
+                        vaultRepository.updateConversation(conv.copy(mcpToolsEnabled = true))
+                    }
+                }
+            } else {
+                draftConfig.value = draftConfig.value.copy(mcpToolsEnabled = true)
+            }
+            val refUrlHint = creation.remoteUrl.takeIf { it.isNotBlank() }?.let { " (reference URL: $it)" }.orEmpty()
+            composerText.value = if (animateToVideo) {
+                "Animate this image into a smooth cinematic video$refUrlHint. Motion direction: "
+            } else {
+                "Edit and remix this image$refUrlHint: "
+            }
+            showSnackbar(
+                if (animateToVideo) "Staged for Animate to Video (Tools ON)" else "Staged for AI Edit in Chat (Tools ON)",
+            )
+            onDone()
         }
     }
 
@@ -2361,7 +3893,8 @@ class ChatViewModel(
                                     isStreaming = false,
                                     elapsedMs = elapsed,
                                 )
-                            is OpenRouterStreamEvent.ToolCallsRequested -> lane
+                            is OpenRouterStreamEvent.ToolCallsRequested,
+                            is OpenRouterStreamEvent.ImagesReceived -> lane
                         }
                         compareState.value = if (isLaneA) cur.copy(laneA = updatedLane) else cur.copy(laneB = updatedLane)
                     }
@@ -2486,8 +4019,10 @@ class ChatViewModel(
             ?: prefs.defaultModelId
         val created = vaultRepository.createConversation(
             modelId = chosenModelId,
+            providerId = draft.providerId.ifBlank { "openrouter" },
             title = initialTitle.ifBlank { "New Conversation" },
             folderId = folderId,
+            mcpToolsEnabled = draft.mcpToolsEnabled,
             fallbackModelIds = draft.fallbackModelIds,
             systemPromptOverride = draft.systemPromptOverride,
             temperature = draft.temperature,
@@ -2519,6 +4054,8 @@ class ChatViewModel(
                 exportManager = container.exportManager,
                 personaCardEngine = container.personaCardEngine,
                 mcpClient = container.mcpClient,
+                restMediaClient = container.restMediaClient,
+                inlineMediaManager = container.inlineMediaManager,
                 voiceEngineManager = container.voiceEngineManager,
                 usageRepository = container.usageRepository,
                 gitHubRepository = container.gitHubRepository,
