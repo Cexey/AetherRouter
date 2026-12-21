@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.net.Uri
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -13,19 +14,26 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Email
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -36,15 +44,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.model.CreatorProfile
 import com.example.data.model.ExportFormat
+import com.example.viewmodel.BackupImportDialogState
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -297,7 +308,8 @@ fun ExportAndBackupCard(
     onImportBackupSaf: (passphrase: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var vaultPassphrase by remember { mutableStateOf("") }
+    var vaultPassphrase by rememberSaveable { mutableStateOf("") }
+    var showPassphrase by remember { mutableStateOf(false) }
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -400,9 +412,26 @@ fun ExportAndBackupCard(
             OutlinedTextField(
                 value = vaultPassphrase,
                 onValueChange = { vaultPassphrase = it },
-                label = { Text("Optional Passphrase (for cross-device restore)") },
+                label = { Text("Backup Passphrase (Recommended for reinstalls)") },
+                supportingText = {
+                    Text(
+                        text = if (vaultPassphrase.isBlank()) {
+                            "Blank = device Keystore key (same install only — wiped on uninstall). Set a passphrase for portable AES-256-GCM backups."
+                        } else {
+                            "Portable PBKDF2 + AES-256-GCM encryption enabled — survives uninstall/reinstall and phone switches."
+                        },
+                    )
+                },
                 singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
+                visualTransformation = if (showPassphrase) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showPassphrase = !showPassphrase }) {
+                        Icon(
+                            imageVector = if (showPassphrase) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = if (showPassphrase) "Hide passphrase" else "Show passphrase",
+                        )
+                    }
+                },
                 shape = RoundedCornerShape(12.dp),
                 colors = aetherTextFieldColors(),
                 modifier = Modifier
@@ -452,8 +481,232 @@ fun ExportAndBackupCard(
                     modifier = Modifier.size(18.dp),
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Import .orvault or .json Backup")
+                Text("Import .orvault, .json, or .md Backup")
             }
+        }
+    }
+}
+
+@Composable
+fun BackupImportStatusDialog(
+    state: BackupImportDialogState,
+    onSubmitPassphrase: (Uri, String) -> Unit,
+    onOpenImportedChat: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    when (state) {
+        is BackupImportDialogState.Importing -> {
+            AlertDialog(
+                onDismissRequest = {},
+                icon = {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(28.dp),
+                        strokeWidth = 3.dp,
+                    )
+                },
+                title = { Text("Restoring Backup") },
+                text = {
+                    Text(
+                        text = "Decrypting and importing \"${state.fileName}\" into your encrypted vault…",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                },
+                confirmButton = {},
+            )
+        }
+
+        is BackupImportDialogState.NeedsPassphrase -> {
+            var passphraseInput by remember(state.uri, state.errorMessage) { mutableStateOf("") }
+            var showPass by remember { mutableStateOf(false) }
+
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                icon = {
+                    Icon(
+                        imageVector = Icons.Outlined.Lock,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                    )
+                },
+                title = { Text("Enter Backup Passphrase") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "\"${state.fileName}\" is encrypted with a portable passphrase. Enter it below to decrypt and restore your vault.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (!state.errorMessage.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = state.errorMessage,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(10.dp),
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = passphraseInput,
+                            onValueChange = { passphraseInput = it },
+                            label = { Text("Vault Passphrase") },
+                            singleLine = true,
+                            visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { showPass = !showPass }) {
+                                    Icon(
+                                        imageVector = if (showPass) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                        contentDescription = if (showPass) "Hide passphrase" else "Show passphrase",
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = aetherTextFieldColors(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("import_passphrase_dialog_input"),
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { onSubmitPassphrase(state.uri, passphraseInput) },
+                        enabled = passphraseInput.isNotBlank(),
+                        modifier = Modifier.testTag("import_passphrase_dialog_confirm"),
+                    ) {
+                        Text("Decrypt & Restore")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+
+        is BackupImportDialogState.Success -> {
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                icon = {
+                    Icon(
+                        imageVector = Icons.Outlined.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                },
+                title = { Text("Backup Restored") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Imported \"${state.fileName}\" (${state.formatLabel}) into your encrypted local vault.",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = aetherCardBorder(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "• Conversations: ${state.summary.conversationsImported}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                )
+                                Text(
+                                    text = "• Messages: ${state.summary.messagesImported}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                )
+                                if (state.summary.foldersImported > 0) {
+                                    Text(
+                                        text = "• Folders: ${state.summary.foldersImported}",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                }
+                                Text(
+                                    text = "• Encrypted search index rebuilt",
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    val firstId = state.summary.firstConversationId
+                    if (firstId != null) {
+                        Button(onClick = { onOpenImportedChat(firstId) }) {
+                            Text("Open Imported Chat")
+                        }
+                    } else {
+                        Button(onClick = onDismiss) {
+                            Text("Done")
+                        }
+                    }
+                },
+                dismissButton = {
+                    if (state.summary.firstConversationId != null) {
+                        TextButton(onClick = onDismiss) {
+                            Text("Done")
+                        }
+                    }
+                },
+            )
+        }
+
+        is BackupImportDialogState.Failure -> {
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                icon = {
+                    Icon(
+                        imageVector = Icons.Outlined.ErrorOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                },
+                title = { Text(state.title) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (!state.fileName.isNullOrBlank()) {
+                            Text(
+                                text = "File: ${state.fileName}",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                ),
+                            )
+                        }
+                        Text(
+                            text = state.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        if (state.isKeystoreMismatch) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "Tip: Before uninstalling or switching phones, enter a passphrase in the Backup Passphrase box before tapping \"Backup Vault\". Passphrase-protected .orvault files decrypt on any reinstall or device.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(10.dp),
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = onDismiss) {
+                        Text("OK")
+                    }
+                },
+            )
         }
     }
 }

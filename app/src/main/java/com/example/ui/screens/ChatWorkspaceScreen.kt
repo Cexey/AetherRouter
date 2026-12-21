@@ -112,6 +112,7 @@ import com.example.ui.components.aetherSlateButtonColors
 import com.example.ui.components.aetherTextFieldColors
 import com.example.ui.components.AppearanceStudioOverlay
 import com.example.ui.components.AttachWebpageUrlDialog
+import com.example.ui.components.BackupImportStatusDialog
 import com.example.ui.components.ChatComposerPanel
 import com.example.ui.components.ChatDrawerBody
 import com.example.ui.components.ChatMessageItem
@@ -175,6 +176,7 @@ fun ChatWorkspaceScreen(
     chatViewModel: ChatViewModel,
     modelPickerViewModel: ModelPickerViewModel,
     animatedImageLoader: ImageLoader,
+    onLaunchBackupImport: (() -> Unit)? = null,
 ) {
     val uiState by chatViewModel.uiState.collectAsStateWithLifecycle()
     val pickerState by modelPickerViewModel.uiState.collectAsStateWithLifecycle()
@@ -262,7 +264,7 @@ fun ChatWorkspaceScreen(
         }
     }
 
-    // SAF OpenDocument for .orvault / .json Backup Restore
+    // SAF OpenDocument fallback for .orvault / .json / .md Backup Restore
     val importBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -1011,8 +1013,29 @@ fun ChatWorkspaceScreen(
             },
             onImportBackupSaf = { passphrase ->
                 pendingImportPassphrase = passphrase
-                importBackupLauncher.launch(arrayOf("*/*"))
+                chatViewModel.setPendingBackupPassphrase(passphrase)
+                if (onLaunchBackupImport != null) {
+                    onLaunchBackupImport()
+                } else {
+                    importBackupLauncher.launch(arrayOf("*/*"))
+                }
             },
+        )
+    }
+
+    // Explicit Backup Import Progress / Passphrase / Result / Error Dialog
+    // Rendered after VaultAndPreferencesSheet so it always appears above the ModalBottomSheet window
+    val backupImportDialog = uiState.backupImportState
+    if (backupImportDialog != null) {
+        BackupImportStatusDialog(
+            state = backupImportDialog,
+            onSubmitPassphrase = chatViewModel::submitBackupImportPassphrase,
+            onOpenImportedChat = { convId ->
+                chatViewModel.dismissBackupImportDialog()
+                showVaultSheet = false
+                chatViewModel.selectConversation(convId)
+            },
+            onDismiss = chatViewModel::dismissBackupImportDialog,
         )
     }
 

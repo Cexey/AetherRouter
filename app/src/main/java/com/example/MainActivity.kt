@@ -1,8 +1,10 @@
 package com.example
 
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +26,19 @@ class MainActivity : FragmentActivity() {
     private var isVaultUnlocked by mutableStateOf(false)
     private var biometricErrorMessage by mutableStateOf<String?>(null)
     private var lastBiometricEnabled: Boolean = false
+    private var pendingBackupImportUri by mutableStateOf<Uri?>(null)
+
+    /**
+     * Activity-scoped SAF OpenDocument launcher so backup import results are never dropped
+     * if Biometric Vault Lock unmounts [ChatWorkspaceScreen] during [onStop].
+     */
+    private val backupImportLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            pendingBackupImportUri = uri
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,6 +67,15 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
+            // Deliver any SAF backup URI picked via Activity launcher once the vault is unlocked
+            LaunchedEffect(lockActive, pendingBackupImportUri) {
+                val uri = pendingBackupImportUri
+                if (!lockActive && uri != null) {
+                    pendingBackupImportUri = null
+                    chatViewModel.importBackupFromSaf(uri)
+                }
+            }
+
             AetherRouterTheme(
                 appearance = prefs.appearance,
             ) {
@@ -65,6 +89,9 @@ class MainActivity : FragmentActivity() {
                         chatViewModel = chatViewModel,
                         modelPickerViewModel = modelPickerViewModel,
                         animatedImageLoader = appContainer.documentExtractor.animatedImageLoader,
+                        onLaunchBackupImport = {
+                            backupImportLauncher.launch(arrayOf("*/*"))
+                        },
                     )
                 }
             }

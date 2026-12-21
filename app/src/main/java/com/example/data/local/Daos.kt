@@ -19,6 +19,9 @@ interface FolderDao {
     @Query("SELECT * FROM folders ORDER BY updatedAt DESC")
     fun observeAllFolders(): Flow<List<FolderEntity>>
 
+    @Query("SELECT id FROM folders")
+    suspend fun getAllFolderIdsOnce(): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertFolder(folder: FolderEntity)
 

@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.core.BackupImportErrorCode
+import com.example.core.BackupImportException
 import com.example.core.CodeArtifactUtils
 import com.example.core.ContextAndCostEstimator
 import com.example.core.ContextCostMetrics
@@ -66,6 +68,7 @@ import com.example.data.model.VaultApiKey
 import com.example.data.model.WebSearchEngine
 import com.example.data.model.WebSearchMode
 import com.example.data.repository.UsageRepository
+import com.example.data.repository.VaultImportSummary
 import com.example.data.repository.VaultRepository
 import com.example.network.GitHubRepository
 import com.example.network.LiveWebFetcher
@@ -132,6 +135,26 @@ data class ModelCompareUiState(
         get() = laneA.isStreaming || laneB.isStreaming
 }
 
+sealed interface BackupImportDialogState {
+    data class Importing(val fileName: String) : BackupImportDialogState
+    data class NeedsPassphrase(
+        val uri: Uri,
+        val fileName: String,
+        val errorMessage: String? = null,
+    ) : BackupImportDialogState
+    data class Success(
+        val summary: VaultImportSummary,
+        val formatLabel: String,
+        val fileName: String,
+    ) : BackupImportDialogState
+    data class Failure(
+        val title: String,
+        val message: String,
+        val fileName: String? = null,
+        val isKeystoreMismatch: Boolean = false,
+    ) : BackupImportDialogState
+}
+
 data class ChatWorkspaceUiState(
     val preferences: AppPreferences = AppPreferences(),
     val clock: LiveClockSnapshot = LiveClockProvider.captureSnapshot(),
@@ -185,6 +208,7 @@ data class ChatWorkspaceUiState(
     val testingMcpServerId: String? = null,
     val activeMediaGenJob: ActiveMediaGenerationJob? = null,
     val isVisualEditSaving: Boolean = false,
+    val backupImportState: BackupImportDialogState? = null,
 ) {
     val isMcpToolsActiveForChat: Boolean
         get() = activeConversation?.let { it.mcpToolsEnabled || it.enabledMcpServerIds.isNotEmpty() }
@@ -256,6 +280,8 @@ class ChatViewModel(
     private val activeMcpExecution = MutableStateFlow<ActiveMcpToolExecution?>(null)
     private val activeMediaGenJob = MutableStateFlow<ActiveMediaGenerationJob?>(null)
     private val isVisualEditSaving = MutableStateFlow(false)
+    private val backupImportState = MutableStateFlow<BackupImportDialogState?>(null)
+    private var pendingBackupPassphrase: String = ""
     private val savingMediaIds = MutableStateFlow<Set<String>>(emptySet())
     private val snackbarMessage = MutableStateFlow<String?>(null)
     private val inAppBrowserUrl = MutableStateFlow<String?>(null)
@@ -378,9 +404,11 @@ class ChatViewModel(
         vaultRepository.observeRestMediaConnectors(),
         vaultRepository.observeMediaCreations(),
         combine(mcpHealthByServerId, testingMcpServerId) { health, testing -> health to testing },
-        combine(activeMediaGenJob, isVisualEditSaving) { job, savingEdit -> job to savingEdit },
-    ) { providers, connectors, creations, healthPair, studioPair ->
-        Tuple5(providers, connectors, creations, healthPair, studioPair)
+        combine(activeMediaGenJob, isVisualEditSaving, backupImportState) { job, savingEdit, backupImport ->
+            Triple(job, savingEdit, backupImport)
+        },
+    ) { providers, connectors, creations, healthPair, studioTriple ->
+        Tuple5(providers, connectors, creations, healthPair, studioTriple)
     }
 
     private val powerToolsFlow = combine(
@@ -409,7 +437,7 @@ class ChatViewModel(
         val restConnectors = suite.b
         val mediaCreations = suite.c
         val (mcpHealthMap, testingServerId) = suite.d
-        val (activeMediaJob, visualEditSaving) = suite.e
+        val (activeMediaJob, visualEditSaving, importDialogState) = suite.e
 
         val allModels = base.e + customProviders.filter { it.isEnabled }.flatMap { it.models }
         val modelId = activeConv?.modelId ?: prefs.defaultModelId
@@ -499,6 +527,7 @@ class ChatViewModel(
             testingMcpServerId = testingServerId,
             activeMediaGenJob = activeMediaJob,
             isVisualEditSaving = visualEditSaving,
+            backupImportState = importDialogState,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -2434,6 +2463,8 @@ class ChatViewModel(
         openRouterAlert.value = null
         liveArtifactPreview.value = null
         gitHubState.value = GitHubStudioUiState()
+        pendingBackupPassphrase = ""
+        backupImportState.value = null
     }
 
     fun setThemeMode(mode: ThemeMode) {
@@ -2530,15 +2561,24 @@ class ChatViewModel(
         onReady: (suggestedName: String, mimeType: String, content: String) -> Unit,
     ) {
         viewModelScope.launch {
-            val snapshot = vaultRepository.exportFullVaultSnapshot()
-            val payload = exportManager.buildEncryptedVaultPayload(
-                folders = snapshot.folders,
-                conversations = snapshot.conversations,
-                messages = snapshot.messages,
-                passphrase = passphrase.trim(),
+            runCatching {
+                val snapshot = vaultRepository.exportFullVaultSnapshot()
+                val payload = exportManager.buildEncryptedVaultPayload(
+                    folders = snapshot.folders,
+                    conversations = snapshot.conversations,
+                    messages = snapshot.messages,
+                    passphrase = passphrase.trim(),
+                )
+                val name = exportManager.suggestedFilename("aetherrouter_vault", ExportFormat.ENCRYPTED_VAULT)
+                name to payload
+            }.fold(
+                onSuccess = { (name, payload) ->
+                    onReady(name, ExportFormat.ENCRYPTED_VAULT.mimeType, payload)
+                },
+                onFailure = { err ->
+                    showSnackbar("Backup export failed: ${err.message ?: "Unexpected error"}")
+                },
             )
-            val name = exportManager.suggestedFilename("aetherrouter_vault", ExportFormat.ENCRYPTED_VAULT)
-            onReady(name, ExportFormat.ENCRYPTED_VAULT.mimeType, payload)
         }
     }
 
@@ -2573,15 +2613,101 @@ class ChatViewModel(
         }
     }
 
-    fun importBackupFromSaf(uri: Uri, passphrase: String = "") {
+    fun setPendingBackupPassphrase(passphrase: String) {
+        pendingBackupPassphrase = passphrase
+    }
+
+    fun dismissBackupImportDialog() {
+        backupImportState.value = null
+    }
+
+    fun submitBackupImportPassphrase(uri: Uri, passphrase: String) {
+        pendingBackupPassphrase = passphrase
+        importBackupFromSaf(uri, passphrase)
+    }
+
+    fun importBackupFromSaf(uri: Uri, passphrase: String = pendingBackupPassphrase) {
         viewModelScope.launch {
-            exportManager.readAndParseImportUri(uri, passphrase.trim()).fold(
+            val resolvedName = runCatching { exportManager.resolveDisplayName(uri) }.getOrDefault("")
+            val displayName = resolvedName.ifBlank { "Selected backup" }
+            val effectivePassphrase = passphrase.trim()
+            backupImportState.value = BackupImportDialogState.Importing(displayName)
+
+            exportManager.readAndParseImportUri(uri, effectivePassphrase).fold(
                 onSuccess = { bundle ->
-                    val count = vaultRepository.importVaultBundle(bundle)
-                    showSnackbar("Imported $count conversation(s) into encrypted vault")
+                    runCatching {
+                        vaultRepository.importVaultBundleWithSummary(bundle)
+                    }.fold(
+                        onSuccess = { summary ->
+                            // Ensure newly restored conversations are immediately visible in the drawer
+                            selectedFolderFilterId.value = null
+                            if (drawerSearchQuery.value.isNotBlank()) {
+                                drawerSearchQuery.value = ""
+                                searchMatchingIds.value = emptySet()
+                            }
+                            if (activeConversationId.value == null && summary.firstConversationId != null) {
+                                activeConversationId.value = summary.firstConversationId
+                            }
+                            pendingBackupPassphrase = ""
+                            val fileName = bundle.sourceFileName.ifBlank { displayName }
+                            val formatLabel = bundle.sourceFormatLabel.ifBlank { "Backup" }
+                            backupImportState.value = BackupImportDialogState.Success(
+                                summary = summary,
+                                formatLabel = formatLabel,
+                                fileName = fileName,
+                            )
+                            val folderPart = if (summary.foldersImported > 0) ", ${summary.foldersImported} folder(s)" else ""
+                            showSnackbar(
+                                "Restored ${summary.conversationsImported} chat(s), ${summary.messagesImported} message(s)$folderPart",
+                            )
+                        },
+                        onFailure = { dbErr ->
+                            val msg = "Parsed backup successfully, but saving to the encrypted vault failed: ${dbErr.message ?: "Database error"}"
+                            backupImportState.value = BackupImportDialogState.Failure(
+                                title = "Vault Save Failed",
+                                message = msg,
+                                fileName = displayName,
+                            )
+                            showSnackbar(msg)
+                        },
+                    )
                 },
                 onFailure = { err ->
-                    showSnackbar(err.message ?: "Import failed")
+                    val importErr = err as? BackupImportException
+                    when (importErr?.code) {
+                        BackupImportErrorCode.PASSPHRASE_REQUIRED -> {
+                            backupImportState.value = BackupImportDialogState.NeedsPassphrase(
+                                uri = uri,
+                                fileName = displayName,
+                                errorMessage = null,
+                            )
+                        }
+                        BackupImportErrorCode.INVALID_PASSPHRASE -> {
+                            backupImportState.value = BackupImportDialogState.NeedsPassphrase(
+                                uri = uri,
+                                fileName = displayName,
+                                errorMessage = importErr.message,
+                            )
+                        }
+                        BackupImportErrorCode.DEVICE_KEY_UNAVAILABLE -> {
+                            backupImportState.value = BackupImportDialogState.Failure(
+                                title = "Device Key Lost on Reinstall",
+                                message = importErr.message,
+                                fileName = displayName,
+                                isKeystoreMismatch = true,
+                            )
+                            showSnackbar("Cannot decrypt install-bound .orvault after reinstall")
+                        }
+                        else -> {
+                            val message = err.message ?: "Import failed for an unknown reason"
+                            backupImportState.value = BackupImportDialogState.Failure(
+                                title = "Backup Import Failed",
+                                message = message,
+                                fileName = displayName,
+                            )
+                            showSnackbar(message)
+                        }
+                    }
                 },
             )
         }

@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import androidx.room.withTransaction
 import com.example.core.CryptoManager
 import com.example.core.ImportedVaultBundle
 import com.example.data.local.AetherDatabase
@@ -59,6 +60,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+data class VaultImportSummary(
+    val foldersImported: Int,
+    val conversationsImported: Int,
+    val messagesImported: Int,
+    val firstConversationId: String? = null,
+)
 
 /**
  * In-memory decrypted search index operating on Dispatchers.Default over AES-256-GCM
@@ -588,27 +596,69 @@ class VaultRepository(
         forkedConv
     }
 
-    suspend fun exportFullVaultSnapshot(): ImportedVaultBundle = withContext(Dispatchers.Default) {
+    suspend fun exportFullVaultSnapshot(): ImportedVaultBundle = withContext(Dispatchers.IO) {
         val folders = folderDao.observeAllFolders().first().map { it.toDomain() }
         val convs = conversationDao.getAllConversationsOnce().map { it.toDomain() }
         val msgs = messageDao.getAllMessagesOnce().map { it.toDomain() }
         ImportedVaultBundle(folders = folders, conversations = convs, messages = msgs)
     }
 
-    suspend fun importVaultBundle(bundle: ImportedVaultBundle): Int = withContext(Dispatchers.Default) {
-        bundle.folders.forEach { folderDao.upsertFolder(it.toEntity()) }
-        bundle.conversations.forEach { conv ->
-            conversationDao.upsertConversation(conv.toEntity())
-            searchIndex.putTitle(conv.id, conv.title)
-        }
-        bundle.messages.forEach { msg ->
-            messageDao.upsertMessage(msg.toEntity())
-            searchIndex.putMessageBody(msg.id, msg.conversationId, msg.content)
-        }
-        bundle.conversations.size
-    }
+    suspend fun importVaultBundle(bundle: ImportedVaultBundle): Int =
+        importVaultBundleWithSummary(bundle).conversationsImported
 
-    suspend fun warmSearchIndex() = withContext(Dispatchers.Default) {
+    suspend fun importVaultBundleWithSummary(bundle: ImportedVaultBundle): VaultImportSummary =
+        withContext(Dispatchers.IO) {
+            val summary = database.withTransaction {
+                bundle.folders.forEach { folderDao.upsertFolder(it.toEntity()) }
+                val knownFolderIds = folderDao.getAllFolderIdsOnce().toSet()
+
+                val importedConvIds = LinkedHashSet<String>()
+                var firstConvId: String? = null
+
+                bundle.conversations.forEach { conv ->
+                    val safeFolderId = conv.folderId?.takeIf { it in knownFolderIds }
+                    val sanitizedConv = if (safeFolderId == conv.folderId) conv else conv.copy(folderId = safeFolderId)
+                    conversationDao.upsertConversation(sanitizedConv.toEntity())
+                    importedConvIds.add(sanitizedConv.id)
+                    if (firstConvId == null) firstConvId = sanitizedConv.id
+                }
+
+                val existingConvIds = conversationDao.getAllConversationsOnce().map { it.id }.toMutableSet()
+                var synthesizedConvCount = 0
+
+                bundle.messages.forEach { msg ->
+                    if (msg.conversationId !in existingConvIds) {
+                        val fallbackConv = Conversation(
+                            id = msg.conversationId,
+                            title = "Imported Chat",
+                            modelId = msg.modelUsed.ifBlank { "anthropic/claude-sonnet-4" },
+                            createdAt = msg.createdAt,
+                            updatedAt = msg.createdAt,
+                        )
+                        conversationDao.upsertConversation(fallbackConv.toEntity())
+                        existingConvIds.add(fallbackConv.id)
+                        importedConvIds.add(fallbackConv.id)
+                        synthesizedConvCount++
+                        if (firstConvId == null) firstConvId = fallbackConv.id
+                    }
+                    messageDao.upsertMessage(msg.toEntity())
+                }
+
+                VaultImportSummary(
+                    foldersImported = bundle.folders.size,
+                    conversationsImported = bundle.conversations.size + synthesizedConvCount,
+                    messagesImported = bundle.messages.size,
+                    firstConversationId = firstConvId,
+                )
+            }
+
+            // Rebuild decrypted in-memory search index immediately after transaction commit
+            searchIndex.clearMemoryCache()
+            warmSearchIndex()
+            summary
+        }
+
+    suspend fun warmSearchIndex() = withContext(Dispatchers.IO) {
         val convs = conversationDao.getAllConversationsOnce()
         for (conv in convs) {
             searchIndex.putTitle(conv.id, cryptoManager.decrypt(conv.title))
