@@ -6,7 +6,7 @@
 
 **A high-craft, offline-first OpenRouter & universal AI client for Android — built for power users, creative studios, and mobile-first developers.**
 
-![Version](https://img.shields.io/badge/version-2.0.0-8A2BE2?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-2.0.1-8A2BE2?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/Android-7.0%2B%20(API%2024--36)-3DDC84?style=for-the-badge&logo=android&logoColor=white)
 ![Language](https://img.shields.io/badge/Kotlin%202.4-Jetpack%20Compose-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)
 ![Database](https://img.shields.io/badge/Room%20DB-Schema%20v6-4285F4?style=for-the-badge&logo=sqlite&logoColor=white)
