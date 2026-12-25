@@ -48,15 +48,21 @@ jobs:
         with:
           gradle-version: 9.3.1
 
-      - name: Restore Consistent Debug Keystore
+            - name: Restore Consistent Debug Keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ -f "debug.keystore.base64" ]; then
-            echo "Decoding saved debug.keystore.base64 so updates preserve existing app data"
-            base64 -d debug.keystore.base64 > debug.keystore
-          elif [ ! -f "debug.keystore" ]; then
-            echo "Generating fallback debug.keystore"
-            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "Restoring permanent debug.keystore from GitHub Actions secret"
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
+          elif [ -f "debug.keystore.base64" ]; then
+            echo "Decoding saved debug.keystore.base64"
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+          else
+            echo "ERROR: DEBUG_KEYSTORE_BASE64 secret is missing. Refusing to sign with a random throwaway key."
+            exit 1
           fi
+          keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "Owner:|SHA256:"
 
       - name: Build Debug APK
         run: |
