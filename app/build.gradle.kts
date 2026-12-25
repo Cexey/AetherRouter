@@ -17,8 +17,8 @@ android {
     minSdk = 24
     targetSdk = 36
     // Release version metadata aligned for GitHub Releases and Obtainium
-    versionCode = 10
-    versionName = "2.0.0"
+    versionCode = 11
+    versionName = "11.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
