@@ -16,6 +16,8 @@ import com.example.data.model.InlineMediaAsset
 import com.example.data.model.MediaAssetKind
 import com.example.data.model.MessageSwipe
 import com.example.data.model.ReasoningEffort
+import com.example.data.model.SkillDocument
+import com.example.data.model.SkillReferenceDoc
 import com.example.data.model.ToolExecutionMeta
 import com.example.data.model.UrlCitation
 import com.example.data.model.WebSearchEngine
@@ -58,6 +60,7 @@ data class ImportedVaultBundle(
     val folders: List<Folder>,
     val conversations: List<Conversation>,
     val messages: List<ChatMessage>,
+    val skills: List<SkillDocument> = emptyList(),
     val sourceFormatLabel: String = "",
     val sourceFileName: String = "",
 )
@@ -72,7 +75,7 @@ class ExportManager(
 ) {
     companion object {
         private const val VAULT_MAGIC = "AETHER_ORVAULT_V1"
-        private const val VAULT_PAYLOAD_VERSION = 2
+        private const val VAULT_PAYLOAD_VERSION = 3
         private const val PBKDF2_ITERATIONS = 120_000
         private const val DEFAULT_IMPORT_MODEL = "anthropic/claude-sonnet-4"
 
@@ -171,6 +174,7 @@ class ExportManager(
         conversations: List<Conversation>,
         messages: List<ChatMessage>,
         passphrase: String = "",
+        skills: List<SkillDocument> = emptyList(),
     ): String {
         val innerJson = JSONObject().apply {
             put("version", VAULT_PAYLOAD_VERSION)
@@ -178,6 +182,7 @@ class ExportManager(
             put("folders", JSONArray().apply { folders.forEach { put(folderToJson(it)) } })
             put("conversations", JSONArray().apply { conversations.forEach { put(conversationToJson(it)) } })
             put("messages", JSONArray().apply { messages.forEach { put(messageToJson(it)) } })
+            put("skills", JSONArray().apply { skills.forEach { put(skillToJson(it)) } })
         }.toString()
 
         val envelope = JSONObject().apply {
@@ -259,6 +264,20 @@ class ExportManager(
             ?.trim()
         return segment.orEmpty()
     }
+
+    /**
+     * Reads raw bytes, display filename, and MIME type from a SAF content URI on [Dispatchers.IO].
+     */
+    suspend fun readRawFileFromSafUri(uri: Uri): Result<Triple<String, String?, ByteArray>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val fileName = resolveDisplayName(uri)
+                val mimeType = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("Unable to read ${fileName.ifBlank { "selected file" }}.")
+                Triple(fileName, mimeType, bytes)
+            }
+        }
 
     suspend fun readAndParseImportUri(
         uri: Uri,
@@ -478,7 +497,7 @@ class ExportManager(
                     put("messages", msgArr)
                 }
             }
-            root.has("conversations") || root.has("messages") || root.has("folders") -> {
+            root.has("conversations") || root.has("messages") || root.has("folders") || root.has("skills") -> {
                 formatLabel = "Vault JSON (.json)"
                 root
             }
@@ -516,6 +535,15 @@ class ExportManager(
             }
         }
 
+        val skills = mutableListOf<SkillDocument>()
+        val skillsArr = payloadJson.optJSONArray("skills")
+        if (skillsArr != null) {
+            for (i in 0 until skillsArr.length()) {
+                val obj = skillsArr.optJSONObject(i) ?: continue
+                skills.add(jsonToSkill(obj))
+            }
+        }
+
         // If messages exist without a parent conversation object, synthesize one so FK constraints hold
         if (convs.isEmpty() && msgs.isNotEmpty()) {
             val synthesizedConvId = msgs.first().conversationId
@@ -530,10 +558,10 @@ class ExportManager(
             )
         }
 
-        if (folders.isEmpty() && convs.isEmpty() && msgs.isEmpty()) {
+        if (folders.isEmpty() && convs.isEmpty() && msgs.isEmpty() && skills.isEmpty()) {
             throw BackupImportException(
                 code = BackupImportErrorCode.EMPTY_FILE,
-                message = "Backup decoded successfully, but contained 0 conversations, messages, or folders.",
+                message = "Backup decoded successfully, but contained 0 conversations, messages, folders, or skills.",
             )
         }
 
@@ -541,6 +569,7 @@ class ExportManager(
             folders = folders,
             conversations = convs,
             messages = msgs,
+            skills = skills,
             sourceFormatLabel = formatLabel,
             sourceFileName = fileName,
         )
@@ -887,6 +916,8 @@ class ExportManager(
         put("enabledMcpServerIds", JSONArray().apply { c.enabledMcpServerIds.forEach { put(it) } })
         put("fallbackModelIds", JSONArray().apply { c.fallbackModelIds.forEach { put(it) } })
         put("enabledLorebookIds", JSONArray().apply { c.enabledLorebookIds.forEach { put(it) } })
+        put("enabledSkillIds", JSONArray().apply { c.enabledSkillIds.forEach { put(it) } })
+        put("disabledGlobalSkillIds", JSONArray().apply { c.disabledGlobalSkillIds.forEach { put(it) } })
         put("contextSummary", c.contextSummary)
         put("summarizedUpToTimestamp", c.summarizedUpToTimestamp)
         put("title", c.title)
@@ -916,6 +947,8 @@ class ExportManager(
         enabledMcpServerIds = o.optStringList("enabledMcpServerIds"),
         fallbackModelIds = o.optStringList("fallbackModelIds"),
         enabledLorebookIds = o.optStringList("enabledLorebookIds"),
+        enabledSkillIds = o.optStringList("enabledSkillIds"),
+        disabledGlobalSkillIds = o.optStringList("disabledGlobalSkillIds"),
         contextSummary = o.optString("contextSummary", ""),
         summarizedUpToTimestamp = o.optLong("summarizedUpToTimestamp", 0L),
         title = o.optString("title", "Imported Chat").ifBlank { "Imported Chat" },
@@ -935,6 +968,63 @@ class ExportManager(
         createdAt = o.optLong("createdAt", System.currentTimeMillis()),
         updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
     )
+
+    private fun skillToJson(s: SkillDocument) = JSONObject().apply {
+        put("id", s.id)
+        put("name", s.name)
+        put("slug", s.slug)
+        put("description", s.description)
+        put("instructionsMarkdown", s.instructionsMarkdown)
+        put("tags", JSONArray().apply { s.tags.forEach { put(it) } })
+        put("extraFrontmatterYaml", s.extraFrontmatterYaml)
+        put(
+            "bundledReferences",
+            JSONArray().apply {
+                s.bundledReferences.forEach { ref ->
+                    put(
+                        JSONObject().apply {
+                            put("path", ref.path)
+                            put("content", ref.content)
+                        },
+                    )
+                }
+            },
+        )
+        put("isGlobalDefault", s.isGlobalDefault)
+        put("sourceFileName", s.sourceFileName)
+        put("updatedAt", s.updatedAt)
+    }
+
+    private fun jsonToSkill(o: JSONObject): SkillDocument {
+        val refs = buildList {
+            val arr = o.optJSONArray("bundledReferences")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val r = arr.optJSONObject(i) ?: continue
+                    val path = r.optString("path").trim()
+                    val content = r.optString("content")
+                    if (path.isNotBlank() && content.isNotBlank()) {
+                        add(SkillReferenceDoc(path = path, content = content))
+                    }
+                }
+            }
+        }
+        val name = o.optString("name", "Imported Skill").ifBlank { "Imported Skill" }
+        val rawSlug = o.optString("slug").ifBlank { name }
+        return SkillDocument(
+            id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+            name = name,
+            slug = SkillMarkdownCodec.slugify(rawSlug),
+            description = o.optString("description", ""),
+            instructionsMarkdown = o.optString("instructionsMarkdown", ""),
+            tags = o.optStringList("tags"),
+            extraFrontmatterYaml = o.optString("extraFrontmatterYaml", ""),
+            bundledReferences = refs,
+            isGlobalDefault = o.optBoolean("isGlobalDefault", false),
+            sourceFileName = o.optString("sourceFileName", ""),
+            updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
+        )
+    }
 
     private fun messageToJson(m: ChatMessage) = JSONObject().apply {
         put("id", m.id)

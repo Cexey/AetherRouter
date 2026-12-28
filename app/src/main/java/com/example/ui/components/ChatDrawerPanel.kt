@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.CompareArrows
@@ -87,6 +88,9 @@ fun ChatDrawerBody(
     onMoveConversationClick: (Conversation) -> Unit,
     onDeleteConversation: (String) -> Unit,
     onOpenPersonaStudio: () -> Unit,
+    onOpenSkillsStudio: () -> Unit = {},
+    skillsCount: Int = 0,
+    activeSkillsCount: Int = 0,
     onOpenMcpHub: () -> Unit,
     onOpenModelCompare: () -> Unit = {},
     onOpenWebSampler: () -> Unit = {},
@@ -470,6 +474,40 @@ fun ChatDrawerBody(
             val drawerPillPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
             val pillColors = aetherSlateButtonColors()
             val pillBorder = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            val tealAccent = MaterialTheme.colorScheme.secondary
+
+            OutlinedButton(
+                onClick = onOpenSkillsStudio,
+                colors = pillColors,
+                border = if (activeSkillsCount > 0) {
+                    BorderStroke(1.dp, tealAccent.copy(alpha = 0.65f))
+                } else {
+                    pillBorder
+                },
+                contentPadding = drawerPillPadding,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("drawer_skills_studio_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Bolt,
+                    contentDescription = null,
+                    tint = tealAccent,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = when {
+                        skillsCount == 0 -> "Skills Studio (SKILL.md)"
+                        activeSkillsCount > 0 -> "Skills Studio • $activeSkillsCount active ($skillsCount)"
+                        else -> "Skills Studio ($skillsCount)"
+                    },
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

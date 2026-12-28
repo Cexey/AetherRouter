@@ -28,6 +28,8 @@ data class ConversationEntity(
     val enabledMcpServerIdsJson: String = "",
     val fallbackModelIdsJson: String = "",
     val enabledLorebookIdsJson: String = "",
+    val enabledSkillIdsJson: String = "",
+    val disabledGlobalSkillIdsJson: String = "",
     val contextSummary: String = "", // Encrypted rolling memory summary
     val summarizedUpToTimestamp: Long = 0L,
     val title: String, // Encrypted via CryptoManager
@@ -242,5 +244,23 @@ data class MediaCreationEntity(
     val width: Int = 0,
     val height: Int = 0,
     val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "skills",
+    indices = [Index(value = ["slug"]), Index(value = ["updatedAt"])],
+)
+data class SkillEntity(
+    @PrimaryKey val id: String,
+    val name: String, // Encrypted via CryptoManager
+    val slug: String, // Normalized lowercase /slug trigger
+    val description: String = "", // Encrypted via CryptoManager
+    val instructionsMarkdown: String = "", // Encrypted via CryptoManager
+    val tagsJson: String = "", // Encrypted JSON array of strings
+    val extraFrontmatterYaml: String = "", // Encrypted preserved unknown YAML lines
+    val referencesJson: String = "", // Encrypted JSON array of SkillReferenceDoc
+    val isGlobalDefault: Boolean = false,
+    val sourceFileName: String = "", // Encrypted via CryptoManager
     val updatedAt: Long = System.currentTimeMillis(),
 )

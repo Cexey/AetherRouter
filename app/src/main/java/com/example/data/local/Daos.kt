@@ -276,3 +276,24 @@ interface MediaCreationDao {
     @Query("DELETE FROM media_creations WHERE id = :id")
     suspend fun deleteCreationById(id: String)
 }
+
+@Dao
+interface SkillDao {
+    @Query("SELECT * FROM skills ORDER BY isGlobalDefault DESC, updatedAt DESC, slug ASC")
+    fun observeAllSkills(): Flow<List<SkillEntity>>
+
+    @Query("SELECT * FROM skills ORDER BY isGlobalDefault DESC, updatedAt DESC, slug ASC")
+    suspend fun getAllSkillsOnce(): List<SkillEntity>
+
+    @Query("SELECT * FROM skills WHERE id = :id LIMIT 1")
+    suspend fun getSkillById(id: String): SkillEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSkill(skill: SkillEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSkills(skills: List<SkillEntity>)
+
+    @Query("DELETE FROM skills WHERE id = :id")
+    suspend fun deleteSkillById(id: String)
+}

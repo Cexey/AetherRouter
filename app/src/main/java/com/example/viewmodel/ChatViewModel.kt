@@ -16,6 +16,7 @@ import com.example.core.InlineMediaManager
 import com.example.core.LiveClockProvider
 import com.example.core.LiveClockSnapshot
 import com.example.core.PersonaCardEngine
+import com.example.core.SkillMarkdownCodec
 import com.example.core.SmartReplyGenerator
 import com.example.core.VoiceEngineManager
 import com.example.core.VoiceUiState
@@ -60,6 +61,8 @@ import com.example.data.model.ReasoningEffort
 import com.example.data.model.RestMediaConnector
 import com.example.data.model.RestMediaKind
 import com.example.data.model.SamplerPreset
+import com.example.data.model.SkillDocument
+import com.example.data.model.SkillReferenceDoc
 import com.example.data.model.SlashPromptTemplate
 import com.example.data.model.ThemeMode
 import com.example.data.model.ToolExecutionMeta
@@ -209,6 +212,10 @@ data class ChatWorkspaceUiState(
     val activeMediaGenJob: ActiveMediaGenerationJob? = null,
     val isVisualEditSaving: Boolean = false,
     val backupImportState: BackupImportDialogState? = null,
+    val skills: List<SkillDocument> = emptyList(),
+    val stagedOneShotSkillIds: List<String> = emptyList(),
+    val activeSkillsForChat: List<SkillDocument> = emptyList(),
+    val activeSkillIdsForChat: Set<String> = emptySet(),
 ) {
     val isMcpToolsActiveForChat: Boolean
         get() = activeConversation?.let { it.mcpToolsEnabled || it.enabledMcpServerIds.isNotEmpty() }
@@ -224,6 +231,9 @@ data class ChatWorkspaceUiState(
         get() = mcpServers.filter { it.isEnabled }.flatMap { srv ->
             srv.prompts.map { srv to it }
         }
+
+    val stagedOneShotSkills: List<SkillDocument>
+        get() = stagedOneShotSkillIds.mapNotNull { id -> skills.firstOrNull { it.id == id } }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -261,6 +271,8 @@ class ChatViewModel(
         val webMaxResults: Int? = null,
         val webMaxTotalResults: Int? = null,
         val fallbackModelIds: List<String> = emptyList(),
+        val enabledSkillIds: List<String> = emptyList(),
+        val disabledGlobalSkillIds: List<String> = emptyList(),
     )
 
     private val activeConversationId = MutableStateFlow<String?>(null)
@@ -271,6 +283,7 @@ class ChatViewModel(
     private val streamingState = MutableStateFlow(StreamingUiState())
     private val composerText = MutableStateFlow("")
     private val stagedAttachments = MutableStateFlow<List<ChatAttachment>>(emptyList())
+    private val stagedOneShotSkillIds = MutableStateFlow<List<String>>(emptyList())
     private val isProcessingAttachment = MutableStateFlow(false)
     private val isFetchingWebpage = MutableStateFlow(false)
     private val isSyncingMcpServerId = MutableStateFlow<String?>(null)
@@ -399,16 +412,26 @@ class ChatViewModel(
         Tuple5(keys, draft.mcpToolsEnabled, pendingConfirm, activeExec, savingIds)
     }
 
+    private val skillsBundleFlow = combine(
+        vaultRepository.observeSkills(),
+        stagedOneShotSkillIds,
+        draftConfig,
+    ) { allSkills, stagedSkillIds, draft ->
+        Triple(allSkills, stagedSkillIds, draft)
+    }
+
     private val powerSuiteFlow = combine(
         vaultRepository.observeCustomLlmProviders(),
         vaultRepository.observeRestMediaConnectors(),
         vaultRepository.observeMediaCreations(),
-        combine(mcpHealthByServerId, testingMcpServerId) { health, testing -> health to testing },
+        combine(mcpHealthByServerId, testingMcpServerId, skillsBundleFlow) { health, testing, skillsTriple ->
+            Triple(health, testing, skillsTriple)
+        },
         combine(activeMediaGenJob, isVisualEditSaving, backupImportState) { job, savingEdit, backupImport ->
             Triple(job, savingEdit, backupImport)
         },
-    ) { providers, connectors, creations, healthPair, studioTriple ->
-        Tuple5(providers, connectors, creations, healthPair, studioTriple)
+    ) { providers, connectors, creations, healthAndSkills, studioTriple ->
+        Tuple5(providers, connectors, creations, healthAndSkills, studioTriple)
     }
 
     private val powerToolsFlow = combine(
@@ -436,12 +459,13 @@ class ChatViewModel(
         val customProviders = suite.a
         val restConnectors = suite.b
         val mediaCreations = suite.c
-        val (mcpHealthMap, testingServerId) = suite.d
+        val (mcpHealthMap, testingServerId, skillsTriple) = suite.d
+        val (allSkills, stagedSkillIds, currentDraft) = skillsTriple
         val (activeMediaJob, visualEditSaving, importDialogState) = suite.e
 
         val allModels = base.e + customProviders.filter { it.isEnabled }.flatMap { it.models }
         val modelId = activeConv?.modelId ?: prefs.defaultModelId
-        val activeProviderId = activeConv?.providerId ?: draftConfig.value.providerId
+        val activeProviderId = activeConv?.providerId ?: currentDraft.providerId
         val modelById = allModels.associateBy { it.id }
         val activeModel = allModels.firstOrNull { it.id == modelId && it.providerId == activeProviderId }
             ?: modelById[modelId]
@@ -458,6 +482,18 @@ class ChatViewModel(
         val projectInstructions = activeConv?.folderId?.let { fid ->
             mediaFolder.a.firstOrNull { it.id == fid }?.projectInstructions.orEmpty()
         }.orEmpty()
+        val effectiveEnabledSkillIds = activeConv?.enabledSkillIds ?: currentDraft.enabledSkillIds
+        val effectiveDisabledGlobalSkillIds = activeConv?.disabledGlobalSkillIds ?: currentDraft.disabledGlobalSkillIds
+        val activeSkillsForChat = resolveEffectiveSkills(
+            allSkills = allSkills,
+            enabledSkillIds = effectiveEnabledSkillIds,
+            disabledGlobalSkillIds = effectiveDisabledGlobalSkillIds,
+        )
+        val activeSkillIdsForChat = activeSkillsForChat.map { it.id }.toSet()
+        val validStagedOneShotIds = stagedSkillIds.filter { sid -> allSkills.any { it.id == sid } }
+        val metricsSkills = (activeSkillsForChat + validStagedOneShotIds.mapNotNull { sid ->
+            allSkills.firstOrNull { it.id == sid }
+        }).distinctBy { it.id }
         val metrics = ContextAndCostEstimator.computeConversationMetrics(
             conversation = activeConv,
             messages = msgs,
@@ -467,6 +503,7 @@ class ChatViewModel(
             activePersona = activePersona,
             activeGlobalLorebooks = enabledLorebooks,
             projectInstructions = projectInstructions,
+            activeSkills = metricsSkills,
         )
         val smartReplies = if (prefs.smartRepliesEnabled && !stream.isStreaming) {
             SmartReplyGenerator.generateSuggestions(msgs)
@@ -528,6 +565,10 @@ class ChatViewModel(
             activeMediaGenJob = activeMediaJob,
             isVisualEditSaving = visualEditSaving,
             backupImportState = importDialogState,
+            skills = allSkills,
+            stagedOneShotSkillIds = validStagedOneShotIds,
+            activeSkillsForChat = activeSkillsForChat,
+            activeSkillIdsForChat = activeSkillIdsForChat,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -783,11 +824,32 @@ class ChatViewModel(
     }
 
     fun sendMessage(overrideText: String? = null) {
-        val text = (overrideText ?: composerText.value).trim()
+        val rawText = (overrideText ?: composerText.value).trim()
         val attachmentsToSend = if (overrideText == null) stagedAttachments.value else emptyList()
-        if ((text.isEmpty() && attachmentsToSend.isEmpty()) || streamingState.value.isStreaming) return
+        if ((rawText.isEmpty() && attachmentsToSend.isEmpty()) || streamingState.value.isStreaming) return
 
         viewModelScope.launch {
+            val allSkills = vaultRepository.getSkillsOnce()
+            val inlineSkillMatch = SkillMarkdownCodec.resolveInlineSlashSkill(rawText, allSkills)
+            val text = if (inlineSkillMatch != null) {
+                if (inlineSkillMatch.second.isBlank() && attachmentsToSend.isEmpty()) {
+                    stageOneShotSkill(inlineSkillMatch.first.id)
+                    if (overrideText == null) {
+                        composerText.value = ""
+                    }
+                    showSnackbar("Skill /${inlineSkillMatch.first.slug} staged — type your message to run it")
+                    return@launch
+                }
+                inlineSkillMatch.second.ifBlank { "Apply the ${inlineSkillMatch.first.name} skill to the attached content." }
+            } else {
+                rawText
+            }
+
+            val oneShotSkillIds = buildList {
+                if (overrideText == null) addAll(stagedOneShotSkillIds.value)
+                inlineSkillMatch?.first?.id?.let { add(it) }
+            }.distinct()
+
             val existingConv = activeConversationId.value?.let { vaultRepository.getConversation(it) }
             val activeProviderId = existingConv?.providerId ?: draftConfig.value.providerId
             val endpoint = resolveEndpointForConversation(activeProviderId).getOrElse { err ->
@@ -818,8 +880,13 @@ class ChatViewModel(
             if (overrideText == null) {
                 composerText.value = ""
                 stagedAttachments.value = emptyList()
+                stagedOneShotSkillIds.value = emptyList()
             }
-            launchCompletionStream(endpoint = endpoint, conversation = conv)
+            launchCompletionStream(
+                endpoint = endpoint,
+                conversation = conv,
+                oneShotSkillIds = oneShotSkillIds,
+            )
         }
     }
 
@@ -1063,6 +1130,7 @@ class ChatViewModel(
         conversation: Conversation,
         maxToolDepth: Int = 5,
         replaceSwipeTargetMessage: ChatMessage? = null,
+        oneShotSkillIds: List<String> = emptyList(),
     ) {
         activeStreamJob?.cancel()
         activeStreamJob = viewModelScope.launch {
@@ -1092,6 +1160,15 @@ class ChatViewModel(
             val folderInstructions = conversation.folderId?.let { fId ->
                 vaultRepository.observeFolders().first().firstOrNull { it.id == fId }?.projectInstructions.orEmpty()
             }.orEmpty()
+
+            val allSkills = vaultRepository.getSkillsOnce()
+            val effectiveSkills = resolveEffectiveSkills(
+                allSkills = allSkills,
+                enabledSkillIds = conversation.enabledSkillIds,
+                disabledGlobalSkillIds = conversation.disabledGlobalSkillIds,
+                oneShotSkillIds = oneShotSkillIds,
+            )
+            val skillsSystemBlock = SkillMarkdownCodec.buildActiveSkillsSystemBlock(effectiveSkills)
 
             val activePersona = conversation.personaId?.let { vaultRepository.getPersonaById(it) }
             val extraLoreEntries = if (conversation.enabledLorebookIds.isNotEmpty()) {
@@ -1214,6 +1291,7 @@ class ChatViewModel(
                         clockSnapshot = clockSnapshot,
                         use24HourClock = prefs.use24HourClock,
                         projectInstructions = folderInstructions,
+                        skillsSystemBlock = skillsSystemBlock,
                         personaSystemBlock = resolvedPersona?.systemBlock.orEmpty(),
                         postHistoryInstructions = resolvedPersona?.postHistoryInstructions.orEmpty(),
                         mcpWireTools = mcpWireTools,
@@ -2548,7 +2626,12 @@ class ChatViewModel(
                 ExportFormat.JSON -> exportManager.formatConversationAsJson(conv, msgs)
                 ExportFormat.ENCRYPTED_VAULT -> {
                     val snapshot = vaultRepository.exportFullVaultSnapshot()
-                    exportManager.buildEncryptedVaultPayload(snapshot.folders, snapshot.conversations, snapshot.messages)
+                    exportManager.buildEncryptedVaultPayload(
+                        folders = snapshot.folders,
+                        conversations = snapshot.conversations,
+                        messages = snapshot.messages,
+                        skills = snapshot.skills,
+                    )
                 }
             }
             val name = exportManager.suggestedFilename(conv.title, format)
@@ -2568,6 +2651,7 @@ class ChatViewModel(
                     conversations = snapshot.conversations,
                     messages = snapshot.messages,
                     passphrase = passphrase.trim(),
+                    skills = snapshot.skills,
                 )
                 val name = exportManager.suggestedFilename("aetherrouter_vault", ExportFormat.ENCRYPTED_VAULT)
                 name to payload
@@ -2657,8 +2741,9 @@ class ChatViewModel(
                                 fileName = fileName,
                             )
                             val folderPart = if (summary.foldersImported > 0) ", ${summary.foldersImported} folder(s)" else ""
+                            val skillPart = if (summary.skillsImported > 0) ", ${summary.skillsImported} skill(s)" else ""
                             showSnackbar(
-                                "Restored ${summary.conversationsImported} chat(s), ${summary.messagesImported} message(s)$folderPart",
+                                "Restored ${summary.conversationsImported} chat(s), ${summary.messagesImported} message(s)$folderPart$skillPart",
                             )
                         },
                         onFailure = { dbErr ->
@@ -3953,6 +4038,13 @@ class ChatViewModel(
             val folderInstructions = conv.folderId?.let { fId ->
                 vaultRepository.observeFolders().first().firstOrNull { it.id == fId }?.projectInstructions.orEmpty()
             }.orEmpty()
+            val compareSkillsBlock = SkillMarkdownCodec.buildActiveSkillsSystemBlock(
+                resolveEffectiveSkills(
+                    allSkills = vaultRepository.getSkillsOnce(),
+                    enabledSkillIds = conv.enabledSkillIds,
+                    disabledGlobalSkillIds = conv.disabledGlobalSkillIds,
+                ),
+            )
             val activePersona = conv.personaId?.let { vaultRepository.getPersonaById(it) }
             val extraLore = if (conv.enabledLorebookIds.isNotEmpty()) {
                 vaultRepository.getGlobalLorebooksOnce()
@@ -3990,6 +4082,7 @@ class ChatViewModel(
                         clockSnapshot = clockSnapshot,
                         use24HourClock = prefs.use24HourClock,
                         projectInstructions = folderInstructions,
+                        skillsSystemBlock = compareSkillsBlock,
                         personaSystemBlock = resolvedPersona?.systemBlock.orEmpty(),
                         postHistoryInstructions = resolvedPersona?.postHistoryInstructions.orEmpty(),
                         includeLocalWebFetchTool = false,
@@ -4129,6 +4222,244 @@ class ChatViewModel(
         snackbarMessage.value = null
     }
 
+    // --- Skills Studio (SKILL.md Create, Edit, Upload, Export, Global/Per-Chat/Slash Activation) ---
+
+    private fun resolveEffectiveSkills(
+        allSkills: List<SkillDocument>,
+        enabledSkillIds: List<String>,
+        disabledGlobalSkillIds: List<String>,
+        oneShotSkillIds: List<String> = emptyList(),
+    ): List<SkillDocument> {
+        val enabledSet = enabledSkillIds.toSet()
+        val disabledSet = disabledGlobalSkillIds.toSet()
+        val oneShotSet = oneShotSkillIds.toSet()
+        return allSkills.filter { skill ->
+            skill.id in oneShotSet ||
+                skill.id in enabledSet ||
+                (skill.isGlobalDefault && skill.id !in disabledSet)
+        }
+    }
+
+    fun saveSkill(
+        existingId: String? = null,
+        name: String,
+        slug: String,
+        description: String,
+        instructionsMarkdown: String,
+        tags: List<String>,
+        extraFrontmatterYaml: String = "",
+        bundledReferences: List<SkillReferenceDoc> = emptyList(),
+        isGlobalDefault: Boolean = false,
+        enableInCurrentChat: Boolean? = null,
+        sourceFileName: String = "",
+        onSaved: ((SkillDocument) -> Unit)? = null,
+    ) {
+        val cleanName = name.trim()
+        val cleanBody = instructionsMarkdown.trim()
+        if (cleanName.isBlank() || cleanBody.isBlank()) {
+            showSnackbar("Skill name and Markdown instructions are required")
+            return
+        }
+        viewModelScope.launch {
+            val existingAll = vaultRepository.getSkillsOnce()
+            val skillId = existingId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+            val uniqueSlug = SkillMarkdownCodec.ensureUniqueSlug(
+                desiredSlug = slug.ifBlank { cleanName },
+                existingSkills = existingAll,
+                excludeSkillId = skillId,
+            )
+            val saved = SkillDocument(
+                id = skillId,
+                name = cleanName.take(80),
+                slug = uniqueSlug,
+                description = description.trim().take(320),
+                instructionsMarkdown = cleanBody,
+                tags = tags.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(12),
+                extraFrontmatterYaml = extraFrontmatterYaml.trim(),
+                bundledReferences = bundledReferences,
+                isGlobalDefault = isGlobalDefault,
+                sourceFileName = sourceFileName.trim(),
+                updatedAt = System.currentTimeMillis(),
+            )
+            vaultRepository.upsertSkill(saved)
+            if (enableInCurrentChat != null) {
+                setSkillActiveInCurrentChatInternal(saved, enableInCurrentChat)
+            }
+            onSaved?.invoke(saved)
+            showSnackbar("Saved skill /${saved.slug}")
+        }
+    }
+
+    fun deleteSkill(skillId: String) {
+        viewModelScope.launch {
+            vaultRepository.deleteSkill(skillId)
+            stagedOneShotSkillIds.value = stagedOneShotSkillIds.value.filterNot { it == skillId }
+            draftConfig.value = draftConfig.value.copy(
+                enabledSkillIds = draftConfig.value.enabledSkillIds.filterNot { it == skillId },
+                disabledGlobalSkillIds = draftConfig.value.disabledGlobalSkillIds.filterNot { it == skillId },
+            )
+            showSnackbar("Skill deleted")
+        }
+    }
+
+    fun toggleSkillGlobalDefault(skillId: String) {
+        viewModelScope.launch {
+            val skill = vaultRepository.getSkillById(skillId) ?: return@launch
+            val nextGlobal = !skill.isGlobalDefault
+            vaultRepository.upsertSkill(skill.copy(isGlobalDefault = nextGlobal))
+            showSnackbar(
+                if (nextGlobal) "/${skill.slug} set as Global Default" else "/${skill.slug} removed from Global Defaults",
+            )
+        }
+    }
+
+    fun toggleSkillForActiveChat(skillId: String) {
+        viewModelScope.launch {
+            val skill = vaultRepository.getSkillById(skillId) ?: return@launch
+            val conv = activeConversationId.value?.let { vaultRepository.getConversation(it) }
+            val currentlyActive = if (conv != null) {
+                (skill.isGlobalDefault && skill.id !in conv.disabledGlobalSkillIds) || skill.id in conv.enabledSkillIds
+            } else {
+                val draft = draftConfig.value
+                (skill.isGlobalDefault && skill.id !in draft.disabledGlobalSkillIds) || skill.id in draft.enabledSkillIds
+            }
+            setSkillActiveInCurrentChatInternal(skill, !currentlyActive)
+        }
+    }
+
+    private suspend fun setSkillActiveInCurrentChatInternal(skill: SkillDocument, active: Boolean) {
+        val conv = activeConversationId.value?.let { vaultRepository.getConversation(it) }
+        if (conv != null) {
+            val nextEnabled = conv.enabledSkillIds.toMutableList()
+            val nextDisabledGlobal = conv.disabledGlobalSkillIds.toMutableList()
+            if (active) {
+                nextDisabledGlobal.remove(skill.id)
+                if (!skill.isGlobalDefault && skill.id !in nextEnabled) {
+                    nextEnabled.add(skill.id)
+                }
+            } else {
+                nextEnabled.remove(skill.id)
+                if (skill.isGlobalDefault && skill.id !in nextDisabledGlobal) {
+                    nextDisabledGlobal.add(skill.id)
+                }
+            }
+            vaultRepository.updateConversation(
+                conv.copy(
+                    enabledSkillIds = nextEnabled,
+                    disabledGlobalSkillIds = nextDisabledGlobal,
+                ),
+            )
+        } else {
+            val draft = draftConfig.value
+            val nextEnabled = draft.enabledSkillIds.toMutableList()
+            val nextDisabledGlobal = draft.disabledGlobalSkillIds.toMutableList()
+            if (active) {
+                nextDisabledGlobal.remove(skill.id)
+                if (!skill.isGlobalDefault && skill.id !in nextEnabled) {
+                    nextEnabled.add(skill.id)
+                }
+            } else {
+                nextEnabled.remove(skill.id)
+                if (skill.isGlobalDefault && skill.id !in nextDisabledGlobal) {
+                    nextDisabledGlobal.add(skill.id)
+                }
+            }
+            draftConfig.value = draft.copy(
+                enabledSkillIds = nextEnabled,
+                disabledGlobalSkillIds = nextDisabledGlobal,
+            )
+        }
+    }
+
+    fun stageOneShotSkill(skillId: String) {
+        val current = stagedOneShotSkillIds.value
+        if (skillId !in current) {
+            stagedOneShotSkillIds.value = current + skillId
+        }
+    }
+
+    fun removeStagedOneShotSkill(skillId: String) {
+        stagedOneShotSkillIds.value = stagedOneShotSkillIds.value.filterNot { it == skillId }
+    }
+
+    fun importSkillsFromSafUri(uri: Uri) {
+        viewModelScope.launch {
+            exportManager.readRawFileFromSafUri(uri).fold(
+                onSuccess = { (fileName, mimeType, bytes) ->
+                    SkillMarkdownCodec.importFromBytes(
+                        bytes = bytes,
+                        fileName = fileName,
+                        mimeType = mimeType,
+                    ).fold(
+                        onSuccess = { result ->
+                            val existing = vaultRepository.getSkillsOnce().toMutableList()
+                            val uniqueToSave = mutableListOf<SkillDocument>()
+                            for (rawSkill in result.importedSkills) {
+                                val uniqueSlug = SkillMarkdownCodec.ensureUniqueSlug(
+                                    desiredSlug = rawSkill.slug,
+                                    existingSkills = existing,
+                                )
+                                val finalized = rawSkill.copy(slug = uniqueSlug)
+                                existing.add(finalized)
+                                uniqueToSave.add(finalized)
+                            }
+                            vaultRepository.upsertSkills(uniqueToSave)
+                            val count = uniqueToSave.size
+                            val warningSuffix = if (result.warnings.isNotEmpty()) {
+                                " (${result.warnings.size} skipped)"
+                            } else {
+                                ""
+                            }
+                            val message = if (count == 1) {
+                                val only = uniqueToSave.first()
+                                val refSuffix = if (only.bundledReferences.isNotEmpty()) {
+                                    " + ${only.bundledReferences.size} ref(s)"
+                                } else {
+                                    ""
+                                }
+                                "Imported skill /${only.slug}$refSuffix$warningSuffix"
+                            } else {
+                                "Imported $count skills from ${result.sourceLabel}$warningSuffix"
+                            }
+                            showSnackbar(message)
+                        },
+                        onFailure = { err ->
+                            showSnackbar(err.message ?: "Could not parse SKILL.md or ZIP skill pack")
+                        },
+                    )
+                },
+                onFailure = { err ->
+                    showSnackbar("Failed to read skill file: ${err.message ?: "Access error"}")
+                },
+            )
+        }
+    }
+
+    fun prepareSkillExport(
+        skill: SkillDocument,
+        onReady: (suggestedName: String, mimeType: String, content: String) -> Unit,
+    ) {
+        val markdown = SkillMarkdownCodec.toSkillMarkdown(skill)
+        onReady(skill.suggestedFileName(), "text/markdown", markdown)
+    }
+
+    fun shareSkillMarkdownFile(
+        skill: SkillDocument,
+        onIntentReady: (Intent) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val markdown = SkillMarkdownCodec.toSkillMarkdown(skill)
+            exportManager.createShareIntentForFile(
+                fileName = skill.suggestedFileName(),
+                mimeType = "text/markdown",
+                content = markdown,
+            ).fold(
+                onSuccess = onIntentReady,
+                onFailure = { err -> showSnackbar("Share failed: ${err.message}") },
+            )
+        }
+    }
+
     private suspend fun ensureActiveConversation(initialTitle: String = "New Conversation"): Conversation {
         val currentId = activeConversationId.value
         if (currentId != null) {
@@ -4150,6 +4481,8 @@ class ChatViewModel(
             folderId = folderId,
             mcpToolsEnabled = draft.mcpToolsEnabled,
             fallbackModelIds = draft.fallbackModelIds,
+            enabledSkillIds = draft.enabledSkillIds,
+            disabledGlobalSkillIds = draft.disabledGlobalSkillIds,
             systemPromptOverride = draft.systemPromptOverride,
             temperature = draft.temperature,
             topP = draft.topP,

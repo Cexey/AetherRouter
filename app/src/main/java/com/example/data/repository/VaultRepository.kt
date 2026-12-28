@@ -16,6 +16,7 @@ import com.example.data.local.MessageEntity
 import com.example.data.local.PersonaCardEntity
 import com.example.data.local.RestMediaConnectorEntity
 import com.example.data.local.SamplerPresetEntity
+import com.example.data.local.SkillEntity
 import com.example.data.local.SlashPromptTemplateEntity
 import com.example.data.local.VaultApiKeyEntity
 import com.example.data.model.AttachmentKind
@@ -42,6 +43,8 @@ import com.example.data.model.ReasoningEffort
 import com.example.data.model.RestMediaConnector
 import com.example.data.model.RestMediaKind
 import com.example.data.model.SamplerPreset
+import com.example.data.model.SkillDocument
+import com.example.data.model.SkillReferenceDoc
 import com.example.data.model.SlashPromptTemplate
 import com.example.data.model.ToolExecutionMeta
 import com.example.data.model.UrlCitation
@@ -65,6 +68,7 @@ data class VaultImportSummary(
     val foldersImported: Int,
     val conversationsImported: Int,
     val messagesImported: Int,
+    val skillsImported: Int = 0,
     val firstConversationId: String? = null,
 )
 
@@ -133,6 +137,7 @@ class VaultRepository(
     private val customLlmProviderDao = database.customLlmProviderDao()
     private val restMediaConnectorDao = database.restMediaConnectorDao()
     private val mediaCreationDao = database.mediaCreationDao()
+    private val skillDao = database.skillDao()
 
     val searchIndex = EncryptedSearchIndex()
 
@@ -187,6 +192,45 @@ class VaultRepository(
         mcpServerDao.observeAllServers()
             .map { entities -> entities.map { it.toDomain() } }
             .flowOn(Dispatchers.Default)
+
+    fun observeSkills(): Flow<List<SkillDocument>> =
+        skillDao.observeAllSkills()
+            .map { entities -> entities.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
+
+    suspend fun getSkillsOnce(): List<SkillDocument> = withContext(Dispatchers.Default) {
+        skillDao.getAllSkillsOnce().map { it.toDomain() }
+    }
+
+    suspend fun getSkillById(id: String): SkillDocument? = withContext(Dispatchers.Default) {
+        skillDao.getSkillById(id)?.toDomain()
+    }
+
+    suspend fun upsertSkill(skill: SkillDocument) = withContext(Dispatchers.Default) {
+        skillDao.upsertSkill(skill.copy(updatedAt = System.currentTimeMillis()).toEntity())
+    }
+
+    suspend fun upsertSkills(skills: List<SkillDocument>) = withContext(Dispatchers.Default) {
+        val now = System.currentTimeMillis()
+        skillDao.upsertSkills(skills.map { it.copy(updatedAt = now).toEntity() })
+    }
+
+    suspend fun deleteSkill(id: String) = withContext(Dispatchers.Default) {
+        val convs = conversationDao.getAllConversationsOnce()
+        for (c in convs) {
+            val enabled = parseStringListJson(c.enabledSkillIdsJson)
+            val disabled = parseStringListJson(c.disabledGlobalSkillIdsJson)
+            if (id in enabled || id in disabled) {
+                conversationDao.updateConversation(
+                    c.copy(
+                        enabledSkillIdsJson = serializeStringListJson(enabled.filterNot { it == id }),
+                        disabledGlobalSkillIdsJson = serializeStringListJson(disabled.filterNot { it == id }),
+                    ),
+                )
+            }
+        }
+        skillDao.deleteSkillById(id)
+    }
 
     suspend fun getPersonaById(id: String): PersonaCard? = withContext(Dispatchers.Default) {
         personaDao.getPersonaById(id)?.toDomain()
@@ -488,6 +532,8 @@ class VaultRepository(
         enabledMcpServerIds: List<String> = emptyList(),
         fallbackModelIds: List<String> = emptyList(),
         enabledLorebookIds: List<String> = emptyList(),
+        enabledSkillIds: List<String> = emptyList(),
+        disabledGlobalSkillIds: List<String> = emptyList(),
         systemPromptOverride: String = "",
         temperature: Float = 0.7f,
         topP: Float = 1.0f,
@@ -510,6 +556,8 @@ class VaultRepository(
             enabledMcpServerIds = enabledMcpServerIds,
             fallbackModelIds = fallbackModelIds,
             enabledLorebookIds = enabledLorebookIds,
+            enabledSkillIds = enabledSkillIds,
+            disabledGlobalSkillIds = disabledGlobalSkillIds,
             title = title,
             modelId = modelId,
             systemPromptOverride = systemPromptOverride,
@@ -600,7 +648,8 @@ class VaultRepository(
         val folders = folderDao.observeAllFolders().first().map { it.toDomain() }
         val convs = conversationDao.getAllConversationsOnce().map { it.toDomain() }
         val msgs = messageDao.getAllMessagesOnce().map { it.toDomain() }
-        ImportedVaultBundle(folders = folders, conversations = convs, messages = msgs)
+        val skills = skillDao.getAllSkillsOnce().map { it.toDomain() }
+        ImportedVaultBundle(folders = folders, conversations = convs, messages = msgs, skills = skills)
     }
 
     suspend fun importVaultBundle(bundle: ImportedVaultBundle): Int =
@@ -611,6 +660,8 @@ class VaultRepository(
             val summary = database.withTransaction {
                 bundle.folders.forEach { folderDao.upsertFolder(it.toEntity()) }
                 val knownFolderIds = folderDao.getAllFolderIdsOnce().toSet()
+
+                bundle.skills.forEach { skillDao.upsertSkill(it.toEntity()) }
 
                 val importedConvIds = LinkedHashSet<String>()
                 var firstConvId: String? = null
@@ -648,6 +699,7 @@ class VaultRepository(
                     foldersImported = bundle.folders.size,
                     conversationsImported = bundle.conversations.size + synthesizedConvCount,
                     messagesImported = bundle.messages.size,
+                    skillsImported = bundle.skills.size,
                     firstConversationId = firstConvId,
                 )
             }
@@ -778,6 +830,8 @@ class VaultRepository(
         enabledMcpServerIds = parseStringListJson(enabledMcpServerIdsJson),
         fallbackModelIds = parseStringListJson(fallbackModelIdsJson),
         enabledLorebookIds = parseStringListJson(enabledLorebookIdsJson),
+        enabledSkillIds = parseStringListJson(enabledSkillIdsJson),
+        disabledGlobalSkillIds = parseStringListJson(disabledGlobalSkillIdsJson),
         contextSummary = cryptoManager.decrypt(contextSummary),
         summarizedUpToTimestamp = summarizedUpToTimestamp,
         title = cryptoManager.decrypt(title).ifBlank { "Untitled Chat" },
@@ -808,6 +862,8 @@ class VaultRepository(
         enabledMcpServerIdsJson = serializeStringListJson(enabledMcpServerIds),
         fallbackModelIdsJson = serializeStringListJson(fallbackModelIds),
         enabledLorebookIdsJson = serializeStringListJson(enabledLorebookIds),
+        enabledSkillIdsJson = serializeStringListJson(enabledSkillIds),
+        disabledGlobalSkillIdsJson = serializeStringListJson(disabledGlobalSkillIds),
         contextSummary = cryptoManager.encrypt(contextSummary),
         summarizedUpToTimestamp = summarizedUpToTimestamp,
         title = cryptoManager.encrypt(title),
@@ -827,6 +883,74 @@ class VaultRepository(
         createdAt = createdAt,
         updatedAt = updatedAt,
     )
+
+    private fun SkillEntity.toDomain(): SkillDocument {
+        val decryptedName = cryptoManager.decrypt(name).ifBlank { slug.ifBlank { "Skill" } }
+        val decryptedDesc = cryptoManager.decrypt(description)
+        val decryptedBody = cryptoManager.decrypt(instructionsMarkdown)
+        val decryptedTags = parseStringListJson(cryptoManager.decrypt(tagsJson))
+        val decryptedExtra = cryptoManager.decrypt(extraFrontmatterYaml)
+        val decryptedSource = cryptoManager.decrypt(sourceFileName)
+        val decryptedRefsRaw = cryptoManager.decrypt(referencesJson)
+        val refs = buildList {
+            if (decryptedRefsRaw.isNotBlank()) {
+                val arr = runCatching { JSONArray(decryptedRefsRaw) }.getOrNull()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val path = o.optString("path").trim()
+                        val content = o.optString("content")
+                        if (path.isNotBlank() && content.isNotBlank()) {
+                            add(SkillReferenceDoc(path = path, content = content))
+                        }
+                    }
+                }
+            }
+        }
+        return SkillDocument(
+            id = id,
+            name = decryptedName,
+            slug = slug.ifBlank { com.example.core.SkillMarkdownCodec.slugify(decryptedName) },
+            description = decryptedDesc,
+            instructionsMarkdown = decryptedBody,
+            tags = decryptedTags,
+            extraFrontmatterYaml = decryptedExtra,
+            bundledReferences = refs,
+            isGlobalDefault = isGlobalDefault,
+            sourceFileName = decryptedSource,
+            updatedAt = updatedAt,
+        )
+    }
+
+    private fun SkillDocument.toEntity(): SkillEntity {
+        val refsJson = if (bundledReferences.isEmpty()) {
+            ""
+        } else {
+            JSONArray().apply {
+                bundledReferences.forEach { ref ->
+                    put(
+                        JSONObject().apply {
+                            put("path", ref.path)
+                            put("content", ref.content)
+                        },
+                    )
+                }
+            }.toString()
+        }
+        return SkillEntity(
+            id = id,
+            name = cryptoManager.encrypt(name),
+            slug = com.example.core.SkillMarkdownCodec.slugify(slug.ifBlank { name }),
+            description = cryptoManager.encrypt(description),
+            instructionsMarkdown = cryptoManager.encrypt(instructionsMarkdown),
+            tagsJson = cryptoManager.encrypt(serializeStringListJson(tags)),
+            extraFrontmatterYaml = cryptoManager.encrypt(extraFrontmatterYaml),
+            referencesJson = cryptoManager.encrypt(refsJson),
+            isGlobalDefault = isGlobalDefault,
+            sourceFileName = cryptoManager.encrypt(sourceFileName),
+            updatedAt = updatedAt,
+        )
+    }
 
     private fun PersonaCardEntity.toDomain(): PersonaCard {
         val decryptedName = cryptoManager.decrypt(name).ifBlank { "Persona" }

@@ -285,6 +285,8 @@ data class Conversation(
     val enabledMcpServerIds: List<String> = emptyList(),
     val fallbackModelIds: List<String> = emptyList(),
     val enabledLorebookIds: List<String> = emptyList(),
+    val enabledSkillIds: List<String> = emptyList(),
+    val disabledGlobalSkillIds: List<String> = emptyList(),
     val contextSummary: String = "",
     val summarizedUpToTimestamp: Long = 0L,
     val title: String,

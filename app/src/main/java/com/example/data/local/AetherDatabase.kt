@@ -23,8 +23,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CustomLlmProviderEntity::class,
         RestMediaConnectorEntity::class,
         MediaCreationEntity::class,
+        SkillEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class AetherDatabase : RoomDatabase() {
@@ -42,6 +43,7 @@ abstract class AetherDatabase : RoomDatabase() {
     abstract fun customLlmProviderDao(): CustomLlmProviderDao
     abstract fun restMediaConnectorDao(): RestMediaConnectorDao
     abstract fun mediaCreationDao(): MediaCreationDao
+    abstract fun skillDao(): SkillDao
 
     companion object {
         private val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -250,6 +252,33 @@ abstract class AetherDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `conversations` ADD COLUMN `enabledSkillIdsJson` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `conversations` ADD COLUMN `disabledGlobalSkillIdsJson` TEXT NOT NULL DEFAULT ''")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `skills` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `slug` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `instructionsMarkdown` TEXT NOT NULL,
+                        `tagsJson` TEXT NOT NULL,
+                        `extraFrontmatterYaml` TEXT NOT NULL,
+                        `referencesJson` TEXT NOT NULL,
+                        `isGlobalDefault` INTEGER NOT NULL,
+                        `sourceFileName` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_skills_slug` ON `skills` (`slug`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_skills_updatedAt` ON `skills` (`updatedAt`)")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AetherDatabase? = null
 
@@ -260,7 +289,14 @@ abstract class AetherDatabase : RoomDatabase() {
                     AetherDatabase::class.java,
                     "aetherrouter_vault.db",
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                    )
                     .fallbackToDestructiveMigration(dropAllTables = false)
                     .build()
                     .also { INSTANCE = it }

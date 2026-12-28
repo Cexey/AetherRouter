@@ -19,6 +19,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.CompareArrows
 import androidx.compose.material.icons.outlined.Compress
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -57,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import com.example.core.ContextCostMetrics
 import com.example.data.model.McpPromptDef
 import com.example.data.model.McpServerConfig
+import com.example.data.model.SkillDocument
 import com.example.data.model.SlashPromptTemplate
 import com.example.ui.theme.LiveWebActiveColor
 
@@ -252,9 +254,18 @@ sealed class SlashCommandEntry(
     data object ToggleWeb : SlashCommandEntry("/web", "Toggle Live Web", "Switch Live Web search on/off", Icons.Outlined.Language)
     data object CompareModels : SlashCommandEntry("/compare", "Compare 2 Models", "Stream one prompt to two models side-by-side", Icons.Outlined.CompareArrows)
     data object OpenPersonas : SlashCommandEntry("/persona", "Persona & Lorebooks", "Open SillyTavern Persona & Shared Lorebook Studio", Icons.Outlined.Face)
+    data object OpenSkills : SlashCommandEntry("/skills", "Skills Studio (SKILL.md)", "Manage, create, upload & toggle SKILL.md modules", Icons.Outlined.Bolt)
     data object CompressContext : SlashCommandEntry("/compress", "Compress Context", "Summarize earlier turns to free up context window", Icons.Outlined.Compress)
     data object NewChat : SlashCommandEntry("/new", "New Conversation", "Start a clean conversation thread", Icons.Outlined.Add)
     data object ClearChat : SlashCommandEntry("/clear", "Clear Messages", "Clear messages in this conversation", Icons.Outlined.DeleteOutline)
+    data class SkillTrigger(val skill: SkillDocument) : SlashCommandEntry(
+        command = "/${skill.slug}",
+        title = "${skill.name} (1-Shot Skill)",
+        subtitle = skill.description.ifBlank {
+            skill.instructionsMarkdown.replace('\n', ' ').take(64)
+        },
+        icon = Icons.Outlined.Bolt,
+    )
     data class CustomTemplate(val template: SlashPromptTemplate) : SlashCommandEntry(
         command = "/${template.command}",
         title = template.title,
@@ -285,27 +296,38 @@ sealed class SlashCommandEntry(
 fun SlashCommandPalette(
     query: String,
     customTemplates: List<SlashPromptTemplate>,
+    skills: List<SkillDocument> = emptyList(),
     mcpPrompts: List<Pair<McpServerConfig, McpPromptDef>> = emptyList(),
     onSelectCommand: (SlashCommandEntry) -> Unit,
     onManageTemplatesClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val needle = query.trim().lowercase()
-    val allEntries = remember(customTemplates, mcpPrompts) {
+    val allEntries = remember(customTemplates, skills, mcpPrompts) {
         listOf(
             SlashCommandEntry.ToggleWeb,
             SlashCommandEntry.CompareModels,
             SlashCommandEntry.OpenPersonas,
+            SlashCommandEntry.OpenSkills,
             SlashCommandEntry.CompressContext,
             SlashCommandEntry.NewChat,
             SlashCommandEntry.ClearChat,
-        ) + customTemplates.map { SlashCommandEntry.CustomTemplate(it) } +
+        ) + skills.map { SlashCommandEntry.SkillTrigger(it) } +
+            customTemplates.map { SlashCommandEntry.CustomTemplate(it) } +
             mcpPrompts.map { (srv, p) -> SlashCommandEntry.McpPrompt(srv, p) }
     }
     val filtered = remember(needle, allEntries) {
         if (needle == "/") allEntries
-        else allEntries.filter {
-            it.command.lowercase().contains(needle) || it.title.lowercase().contains(needle.removePrefix("/"))
+        else {
+            val bare = needle.removePrefix("/")
+            allEntries.filter { entry ->
+                entry.command.lowercase().contains(needle) ||
+                    entry.title.lowercase().contains(bare) ||
+                    (entry is SlashCommandEntry.SkillTrigger && (
+                        entry.skill.description.lowercase().contains(bare) ||
+                            entry.skill.tags.any { tag -> tag.lowercase().contains(bare) }
+                        ))
+            }
         }
     }
 
@@ -356,6 +378,8 @@ fun SlashCommandPalette(
             filtered.forEach { entry ->
                 val entryTint = when (entry) {
                     SlashCommandEntry.ToggleWeb -> LiveWebActiveColor
+                    SlashCommandEntry.OpenSkills,
+                    is SlashCommandEntry.SkillTrigger -> MaterialTheme.colorScheme.secondary
                     SlashCommandEntry.CompareModels,
                     SlashCommandEntry.OpenPersonas,
                     is SlashCommandEntry.CustomTemplate -> MaterialTheme.colorScheme.tertiary

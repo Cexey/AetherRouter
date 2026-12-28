@@ -43,6 +43,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.CompareArrows
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Face
@@ -134,6 +135,7 @@ import com.example.ui.components.MoveToFolderDialog
 import com.example.ui.components.PersonaStudioOverlay
 import com.example.ui.components.ProjectFolderDialog
 import com.example.ui.components.QuickVisualEditorOverlay
+import com.example.ui.components.SkillsStudioOverlay
 import com.example.ui.components.SlashCommandEntry
 import com.example.ui.components.SlashTemplatesManagerDialog
 import com.example.ui.components.StreamingAssistantBubble
@@ -177,6 +179,7 @@ fun ChatWorkspaceScreen(
     modelPickerViewModel: ModelPickerViewModel,
     animatedImageLoader: ImageLoader,
     onLaunchBackupImport: (() -> Unit)? = null,
+    onLaunchSkillImport: (() -> Unit)? = null,
 ) {
     val uiState by chatViewModel.uiState.collectAsStateWithLifecycle()
     val pickerState by modelPickerViewModel.uiState.collectAsStateWithLifecycle()
@@ -191,6 +194,7 @@ fun ChatWorkspaceScreen(
     var showModelCompare by remember { mutableStateOf(false) }
     var showAppearanceStudio by remember { mutableStateOf(false) }
     var showPersonaStudio by remember { mutableStateOf(false) }
+    var showSkillsStudio by remember { mutableStateOf(false) }
     var showMcpHub by remember { mutableStateOf(false) }
     var showVoiceMode by remember { mutableStateOf(false) }
     var showUsageStudio by remember { mutableStateOf(false) }
@@ -279,6 +283,15 @@ fun ChatWorkspaceScreen(
     ) { uri ->
         if (uri != null) {
             chatViewModel.importPersonaFromUri(uri)
+        }
+    }
+
+    // SAF OpenDocument fallback for SKILL.md / .md / .zip skill pack import
+    val importSkillFallbackLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            chatViewModel.importSkillsFromSafUri(uri)
         }
     }
 
@@ -408,6 +421,12 @@ fun ChatWorkspaceScreen(
                     if (closeAfter) scope.launch { drawerState.close() }
                     showPersonaStudio = true
                 },
+                onOpenSkillsStudio = {
+                    if (closeAfter) scope.launch { drawerState.close() }
+                    showSkillsStudio = true
+                },
+                skillsCount = uiState.skills.size,
+                activeSkillsCount = uiState.activeSkillsForChat.size,
                 onOpenMcpHub = {
                     if (closeAfter) scope.launch { drawerState.close() }
                     showMcpHub = true
@@ -462,6 +481,7 @@ fun ChatWorkspaceScreen(
                         onOpenDrawer = { scope.launch { drawerState.open() } },
                         onOpenModelPicker = { showModelPicker = true },
                         onOpenPersonaStudio = { showPersonaStudio = true },
+                        onOpenSkillsStudio = { showSkillsStudio = true },
                         onOpenMcpHub = { showMcpHub = true },
                         onToggleMcpTools = chatViewModel::toggleMcpToolsForActiveChat,
                         onToggleWebSearch = chatViewModel::toggleQuickWebSearch,
@@ -477,6 +497,9 @@ fun ChatWorkspaceScreen(
                         customStickers = uiState.customStickers,
                         smartReplies = uiState.smartReplies,
                         slashTemplates = uiState.slashTemplates,
+                        skills = uiState.skills,
+                        stagedOneShotSkills = uiState.stagedOneShotSkills,
+                        onRemoveStagedSkill = chatViewModel::removeStagedOneShotSkill,
                         mcpPrompts = uiState.mcpSlashPrompts,
                         imageLoader = animatedImageLoader,
                         isStreaming = uiState.streaming.isStreaming,
@@ -494,9 +517,14 @@ fun ChatWorkspaceScreen(
                                 SlashCommandEntry.ToggleWeb -> chatViewModel.toggleQuickWebSearch()
                                 SlashCommandEntry.CompareModels -> showModelCompare = true
                                 SlashCommandEntry.OpenPersonas -> showPersonaStudio = true
+                                SlashCommandEntry.OpenSkills -> showSkillsStudio = true
                                 SlashCommandEntry.CompressContext -> chatViewModel.compressActiveConversationContext()
                                 SlashCommandEntry.NewChat -> chatViewModel.startNewConversation()
                                 SlashCommandEntry.ClearChat -> chatViewModel.clearActiveConversationMessages()
+                                is SlashCommandEntry.SkillTrigger -> {
+                                    chatViewModel.stageOneShotSkill(entry.skill.id)
+                                    chatViewModel.showSnackbar("Staged /${entry.skill.slug} for next message")
+                                }
                                 is SlashCommandEntry.CustomTemplate -> Unit
                                 is SlashCommandEntry.McpPrompt -> {
                                     if (entry.prompt.arguments.isEmpty()) {
@@ -704,6 +732,41 @@ fun ChatWorkspaceScreen(
                 onSaveGlobalLorebook = chatViewModel::saveGlobalLorebook,
                 onDeleteGlobalLorebook = chatViewModel::deleteGlobalLorebook,
                 onToggleGlobalLorebook = chatViewModel::toggleGlobalLorebookForActiveChat,
+            )
+        }
+
+        // Full-Screen Skills Studio (SKILL.md Library, Live Markdown Editor, Import/Export)
+        if (showSkillsStudio) {
+            SkillsStudioOverlay(
+                skills = uiState.skills,
+                activeSkillIdsForChat = uiState.activeSkillIdsForChat,
+                onClose = { showSkillsStudio = false },
+                onUploadSkillFileClick = {
+                    if (onLaunchSkillImport != null) {
+                        onLaunchSkillImport()
+                    } else {
+                        importSkillFallbackLauncher.launch(arrayOf("*/*"))
+                    }
+                },
+                onSaveSkill = chatViewModel::saveSkill,
+                onDeleteSkill = chatViewModel::deleteSkill,
+                onToggleSkillForChat = chatViewModel::toggleSkillForActiveChat,
+                onToggleSkillGlobalDefault = chatViewModel::toggleSkillGlobalDefault,
+                onStageOneShotAndClose = { skillId ->
+                    chatViewModel.stageOneShotSkill(skillId)
+                    showSkillsStudio = false
+                    chatViewModel.showSnackbar("Skill staged for next message")
+                },
+                onExportSkillSaf = { skill ->
+                    chatViewModel.prepareSkillExport(skill) { name, mime, content ->
+                        pendingSafExportContent = content
+                        createDocumentLauncher.launch(name to mime)
+                    }
+                },
+                onShareSkillFile = { skill ->
+                    chatViewModel.shareSkillMarkdownFile(skill, ::startShareIntent)
+                },
+                onShowMessage = chatViewModel::showSnackbar,
             )
         }
 
@@ -1161,6 +1224,7 @@ private fun ChatTopHeaderBar(
     onOpenDrawer: () -> Unit,
     onOpenModelPicker: () -> Unit,
     onOpenPersonaStudio: () -> Unit,
+    onOpenSkillsStudio: () -> Unit,
     onOpenMcpHub: () -> Unit,
     onToggleMcpTools: () -> Unit,
     onToggleWebSearch: () -> Unit,
@@ -1303,10 +1367,75 @@ private fun ChatTopHeaderBar(
                         )
                     }
 
+                    Spacer(modifier = Modifier.width(6.dp))
+
                     Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                     ) {
+                        val activeSkillsCount = uiState.activeSkillsForChat.size
+                        val stagedSkillsCount = uiState.stagedOneShotSkills.size
+                        val skillsHighlight = activeSkillsCount > 0 || stagedSkillsCount > 0
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (skillsHighlight) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLow
+                            },
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (skillsHighlight) {
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onOpenSkillsStudio)
+                                .testTag("chat_header_skills_pill"),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Bolt,
+                                    contentDescription = "Open Skills Studio",
+                                    tint = if (skillsHighlight) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = when {
+                                        activeSkillsCount > 0 && stagedSkillsCount > 0 ->
+                                            "Skills: $activeSkillsCount+$stagedSkillsCount"
+                                        activeSkillsCount > 0 -> "Skills: $activeSkillsCount"
+                                        stagedSkillsCount > 0 -> "Skills: +$stagedSkillsCount"
+                                        else -> "Skills"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (skillsHighlight) {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    ),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+
                         val mcpActive = uiState.isMcpToolsActiveForChat
                         val enabledMcpCount = uiState.globallyEnabledToolSourceCount
                         Surface(
@@ -1527,7 +1656,7 @@ private fun ChatTopHeaderBar(
             }
 
             // Live Context Window Meter, Estimated Cost & One-Tap Context Compression Bar
-            if (uiState.messages.isNotEmpty() || uiState.stagedAttachments.isNotEmpty() || uiState.activePersona != null) {
+            if (uiState.messages.isNotEmpty() || uiState.stagedAttachments.isNotEmpty() || uiState.activePersona != null || uiState.activeSkillsForChat.isNotEmpty()) {
                 ContextAndCostBar(
                     metrics = uiState.contextCostMetrics,
                     isCompressing = uiState.isCompressingContext,

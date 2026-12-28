@@ -168,6 +168,7 @@ class OpenRouterStreamClient(
         clockSnapshot: LiveClockSnapshot,
         use24HourClock: Boolean,
         projectInstructions: String = "",
+        skillsSystemBlock: String = "",
         personaSystemBlock: String = "",
         postHistoryInstructions: String = "",
         mcpWireTools: List<Pair<String, McpToolDef>> = emptyList(),
@@ -195,6 +196,7 @@ class OpenRouterStreamClient(
             clockSnapshot = clockSnapshot,
             use24HourClock = use24HourClock,
             projectInstructions = projectInstructions,
+            skillsSystemBlock = skillsSystemBlock,
             personaSystemBlock = personaSystemBlock,
             postHistoryInstructions = postHistoryInstructions,
             mcpWireTools = mcpWireTools,
@@ -508,6 +510,7 @@ class OpenRouterStreamClient(
         clockSnapshot: LiveClockSnapshot,
         use24HourClock: Boolean,
         projectInstructions: String = "",
+        skillsSystemBlock: String = "",
         personaSystemBlock: String = "",
         postHistoryInstructions: String = "",
         mcpWireTools: List<Pair<String, McpToolDef>> = emptyList(),
@@ -546,17 +549,21 @@ class OpenRouterStreamClient(
             root.put("modalities", JSONArray().put("image").put("text"))
         }
 
-        // Build messages array with real-time Android temporal grounding + project + persona + lorebook + summary
+        // Build messages array with real-time Android temporal grounding + project + skills + persona + lorebook + summary
         val messagesArray = JSONArray()
         val systemText = buildString {
             append(clockSnapshot.toPromptContextLine(use24HourClock))
-            if (personaSystemBlock.isNotBlank()) {
-                append("\n\n")
-                append(personaSystemBlock.trim())
-            }
             if (projectInstructions.isNotBlank()) {
                 append("\n\n[Project Instructions]\n")
                 append(projectInstructions.trim())
+            }
+            if (skillsSystemBlock.isNotBlank()) {
+                append("\n\n")
+                append(skillsSystemBlock.trim())
+            }
+            if (personaSystemBlock.isNotBlank()) {
+                append("\n\n")
+                append(personaSystemBlock.trim())
             }
             if (conversation.systemPromptOverride.isNotBlank()) {
                 append("\n\n")

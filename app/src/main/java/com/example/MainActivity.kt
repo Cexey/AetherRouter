@@ -27,6 +27,7 @@ class MainActivity : FragmentActivity() {
     private var biometricErrorMessage by mutableStateOf<String?>(null)
     private var lastBiometricEnabled: Boolean = false
     private var pendingBackupImportUri by mutableStateOf<Uri?>(null)
+    private var pendingSkillImportUri by mutableStateOf<Uri?>(null)
 
     /**
      * Activity-scoped SAF OpenDocument launcher so backup import results are never dropped
@@ -37,6 +38,18 @@ class MainActivity : FragmentActivity() {
     ) { uri ->
         if (uri != null) {
             pendingBackupImportUri = uri
+        }
+    }
+
+    /**
+     * Activity-scoped SAF OpenDocument launcher for SKILL.md / .md / .zip skill pack imports
+     * so Biometric Vault Lock never drops a picked skill file.
+     */
+    private val skillImportLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            pendingSkillImportUri = uri
         }
     }
 
@@ -76,6 +89,15 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
+            // Deliver any SAF skill file URI picked via Activity launcher once the vault is unlocked
+            LaunchedEffect(lockActive, pendingSkillImportUri) {
+                val uri = pendingSkillImportUri
+                if (!lockActive && uri != null) {
+                    pendingSkillImportUri = null
+                    chatViewModel.importSkillsFromSafUri(uri)
+                }
+            }
+
             AetherRouterTheme(
                 appearance = prefs.appearance,
             ) {
@@ -91,6 +113,9 @@ class MainActivity : FragmentActivity() {
                         animatedImageLoader = appContainer.documentExtractor.animatedImageLoader,
                         onLaunchBackupImport = {
                             backupImportLauncher.launch(arrayOf("*/*"))
+                        },
+                        onLaunchSkillImport = {
+                            skillImportLauncher.launch(arrayOf("*/*"))
                         },
                     )
                 }

@@ -629,6 +629,12 @@ fun BackupImportStatusDialog(
                                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                                     )
                                 }
+                                if (state.summary.skillsImported > 0) {
+                                    Text(
+                                        text = "• Skills (SKILL.md): ${state.summary.skillsImported}",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                }
                                 Text(
                                     text = "• Encrypted search index rebuilt",
                                     style = MaterialTheme.typography.bodySmall.copy(

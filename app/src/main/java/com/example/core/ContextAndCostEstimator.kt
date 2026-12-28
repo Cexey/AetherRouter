@@ -6,6 +6,7 @@ import com.example.data.model.Conversation
 import com.example.data.model.GlobalLorebook
 import com.example.data.model.ModelInfo
 import com.example.data.model.PersonaCard
+import com.example.data.model.SkillDocument
 import kotlin.math.ceil
 
 data class ContextCostMetrics(
@@ -40,6 +41,8 @@ data class ContextCostMetrics(
  * Pure Kotlin context window utilization, persona token counter, and live OpenRouter USD cost estimator.
  */
 object ContextAndCostEstimator {
+
+    fun formatCompactCount(tokens: Int): String = ContextCostMetrics.formatCompactCount(tokens)
 
     fun estimateTokens(text: String): Int {
         if (text.isBlank()) return 0
@@ -88,6 +91,7 @@ object ContextAndCostEstimator {
         activePersona: PersonaCard?,
         activeGlobalLorebooks: List<GlobalLorebook>,
         projectInstructions: String,
+        activeSkills: List<SkillDocument> = emptyList(),
     ): ContextCostMetrics {
         val limit = (activeModel?.contextLength ?: conversation?.contextWindowLimit ?: 128_000).coerceAtLeast(4_096)
         val cutoff = conversation?.summarizedUpToTimestamp ?: 0L
@@ -98,6 +102,9 @@ object ContextAndCostEstimator {
             tokens += estimateTokens(conversation.contextSummary)
         }
         tokens += estimateTokens(projectInstructions)
+        activeSkills.forEach { skill ->
+            tokens += skill.estimatedTokens() + 12
+        }
 
         if (activePersona != null) {
             tokens += estimateTokens(activePersona.systemPrompt)

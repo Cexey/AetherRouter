@@ -31,6 +31,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.EmojiEmotions
@@ -44,6 +46,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
@@ -72,6 +76,7 @@ import com.example.data.model.CustomSticker
 import com.example.data.model.McpPromptDef
 import com.example.data.model.McpServerConfig
 import com.example.data.model.OpenRouterAlertState
+import com.example.data.model.SkillDocument
 import com.example.data.model.SlashPromptTemplate
 import com.example.ui.theme.LiveWebActiveColor
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -86,6 +91,9 @@ fun ChatComposerPanel(
     customStickers: List<CustomSticker>,
     smartReplies: List<String>,
     slashTemplates: List<SlashPromptTemplate> = emptyList(),
+    skills: List<SkillDocument> = emptyList(),
+    stagedOneShotSkills: List<SkillDocument> = emptyList(),
+    onRemoveStagedSkill: (String) -> Unit = {},
     mcpPrompts: List<Pair<McpServerConfig, McpPromptDef>> = emptyList(),
     imageLoader: ImageLoader,
     isStreaming: Boolean,
@@ -236,6 +244,7 @@ fun ChatComposerPanel(
                     SlashCommandPalette(
                         query = text,
                         customTemplates = slashTemplates,
+                        skills = skills,
                         mcpPrompts = mcpPrompts,
                         onSelectCommand = { entry ->
                             when (entry) {
@@ -252,6 +261,53 @@ fun ChatComposerPanel(
                         },
                         onManageTemplatesClick = onManageSlashTemplatesClick,
                     )
+                }
+
+                if (stagedOneShotSkills.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .testTag("staged_one_shot_skills_strip"),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        stagedOneShotSkills.forEach { skill ->
+                            InputChip(
+                                selected = true,
+                                onClick = { onRemoveStagedSkill(skill.id) },
+                                colors = InputChipDefaults.inputChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    selectedLeadingIconColor = MaterialTheme.colorScheme.secondary,
+                                    selectedTrailingIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                ),
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Bolt,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = "/${skill.slug} • 1-shot",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                },
+                                trailingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "Remove staged skill ${skill.name}",
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                modifier = Modifier.testTag("staged_skill_chip_${skill.slug}"),
+                            )
+                        }
+                    }
                 }
 
                 if (smartReplies.isNotEmpty() && !isStreaming && hasApiKey && !text.startsWith("/")) {

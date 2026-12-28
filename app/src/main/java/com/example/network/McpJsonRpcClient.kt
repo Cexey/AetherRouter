@@ -1,5 +1,6 @@
 package com.example.network
 
+import com.example.BuildConfig
 import com.example.core.InlineMediaManager
 import com.example.data.model.InlineMediaAsset
 import com.example.data.model.McpPromptArgument
@@ -123,7 +124,7 @@ class McpJsonRpcClient(
                             "clientInfo",
                             JSONObject().apply {
                                 put("name", "AetherRouter")
-                                put("version", "1.0.0")
+                                put("version", BuildConfig.VERSION_NAME)
                             },
                         )
                     },
