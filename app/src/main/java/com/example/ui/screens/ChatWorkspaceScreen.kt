@@ -55,6 +55,7 @@ import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PermMedia
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -107,7 +108,10 @@ import com.example.data.model.McpPromptDef
 import com.example.data.model.McpServerConfig
 import com.example.data.model.MediaCreation
 import com.example.data.model.WebSearchMode
+import com.example.ui.components.ActiveAgentHeaderStrip
 import com.example.ui.components.AetherCrystalEmblem
+import com.example.ui.components.AgentActionApprovalDialog
+import com.example.ui.components.AgentStudioOverlay
 import com.example.ui.components.aetherCardBorder
 import com.example.ui.components.aetherSlateButtonColors
 import com.example.ui.components.aetherTextFieldColors
@@ -123,6 +127,7 @@ import com.example.ui.components.DayDividerHeader
 import com.example.ui.components.GitHubStudioOverlay
 import com.example.ui.components.InAppBrowserOverlay
 import com.example.ui.components.LinkActionChooserSheet
+import com.example.ui.components.LiveAgentPlanCard
 import com.example.ui.components.LiveArtifactPreviewOverlay
 import com.example.ui.components.McpCostConfirmationDialog
 import com.example.ui.components.McpJsonImportExportDialog
@@ -195,6 +200,7 @@ fun ChatWorkspaceScreen(
     var showAppearanceStudio by remember { mutableStateOf(false) }
     var showPersonaStudio by remember { mutableStateOf(false) }
     var showSkillsStudio by remember { mutableStateOf(false) }
+    var showAgentStudio by remember { mutableStateOf(false) }
     var showMcpHub by remember { mutableStateOf(false) }
     var showVoiceMode by remember { mutableStateOf(false) }
     var showUsageStudio by remember { mutableStateOf(false) }
@@ -427,6 +433,12 @@ fun ChatWorkspaceScreen(
                 },
                 skillsCount = uiState.skills.size,
                 activeSkillsCount = uiState.activeSkillsForChat.size,
+                onOpenAgentStudio = {
+                    if (closeAfter) scope.launch { drawerState.close() }
+                    showAgentStudio = true
+                },
+                agentsCount = uiState.agentProfiles.size,
+                activeAgentName = uiState.activeAgent?.name,
                 onOpenMcpHub = {
                     if (closeAfter) scope.launch { drawerState.close() }
                     showMcpHub = true
@@ -482,6 +494,7 @@ fun ChatWorkspaceScreen(
                         onOpenModelPicker = { showModelPicker = true },
                         onOpenPersonaStudio = { showPersonaStudio = true },
                         onOpenSkillsStudio = { showSkillsStudio = true },
+                        onOpenAgentStudio = { showAgentStudio = true },
                         onOpenMcpHub = { showMcpHub = true },
                         onToggleMcpTools = chatViewModel::toggleMcpToolsForActiveChat,
                         onToggleWebSearch = chatViewModel::toggleQuickWebSearch,
@@ -518,6 +531,7 @@ fun ChatWorkspaceScreen(
                                 SlashCommandEntry.CompareModels -> showModelCompare = true
                                 SlashCommandEntry.OpenPersonas -> showPersonaStudio = true
                                 SlashCommandEntry.OpenSkills -> showSkillsStudio = true
+                                SlashCommandEntry.OpenAgents -> showAgentStudio = true
                                 SlashCommandEntry.CompressContext -> chatViewModel.compressActiveConversationContext()
                                 SlashCommandEntry.NewChat -> chatViewModel.startNewConversation()
                                 SlashCommandEntry.ClearChat -> chatViewModel.clearActiveConversationMessages()
@@ -572,12 +586,31 @@ fun ChatWorkspaceScreen(
                     )
                 },
             ) { innerPadding ->
-                ChatTimelineContent(
-                    uiState = uiState,
-                    imageLoader = animatedImageLoader,
+                Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding),
+                ) {
+                    uiState.activeAgent?.let { attachedAgent ->
+                        ActiveAgentHeaderStrip(
+                            agent = attachedAgent,
+                            onOpenAgentStudio = { showAgentStudio = true },
+                            onDetachAgent = chatViewModel::detachAgentFromCurrentChat,
+                        )
+                    }
+                    LiveAgentPlanCard(
+                        runState = uiState.agentRunState,
+                        onPause = chatViewModel::pauseActiveAgentRun,
+                        onResume = chatViewModel::resumeActiveAgentRun,
+                        onStop = chatViewModel::stopActiveAgentRun,
+                        onDismiss = chatViewModel::dismissAgentRunBanner,
+                    )
+                    ChatTimelineContent(
+                        uiState = uiState,
+                        imageLoader = animatedImageLoader,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
                     onOpenKeySetup = { showVaultSheet = true },
                     onOpenModelPicker = { showModelPicker = true },
                     onOpenModelCompare = { showModelCompare = true },
@@ -623,8 +656,9 @@ fun ChatWorkspaceScreen(
                     onEdit = { editingMessage = it },
                     onDelete = { chatViewModel.deleteMessage(it.id) },
                     onSaveMediaAsset = chatViewModel::saveInlineMediaAsset,
-                    onRetryTool = chatViewModel::retryFailedToolMessage,
-                )
+                        onRetryTool = chatViewModel::retryFailedToolMessage,
+                    )
+                }
             }
         }
 
@@ -767,6 +801,38 @@ fun ChatWorkspaceScreen(
                     chatViewModel.shareSkillMarkdownFile(skill, ::startShareIntent)
                 },
                 onShowMessage = chatViewModel::showSnackbar,
+            )
+        }
+
+        // Full-Screen Autonomous Agent Studio (Agent Profiles, Encrypted Memory Vault, Custom REST Webhooks)
+        if (showAgentStudio) {
+            AgentStudioOverlay(
+                agentProfiles = uiState.agentProfiles,
+                activeAgent = uiState.activeAgent,
+                agentMemories = uiState.agentMemories,
+                customWebhooks = uiState.customWebhooks,
+                allModels = uiState.allModels,
+                skills = uiState.skills,
+                personas = uiState.personas,
+                mcpServers = uiState.mcpServers,
+                vaultApiKeys = uiState.vaultApiKeys,
+                hasGitHubPat = uiState.preferences.hasGitHubPat,
+                testingWebhookId = uiState.testingWebhookId,
+                lastWebhookTestResult = uiState.lastWebhookTestResult,
+                onSaveAgentProfile = { profile, activate ->
+                    chatViewModel.saveAgentProfile(profile, activateInCurrentChat = activate)
+                },
+                onDeleteAgentProfile = chatViewModel::deleteAgentProfile,
+                onActivateAgent = chatViewModel::activateAgentInCurrentChat,
+                onDetachAgent = chatViewModel::detachAgentFromCurrentChat,
+                onSaveAgentMemory = chatViewModel::saveAgentMemory,
+                onDeleteAgentMemory = chatViewModel::deleteAgentMemory,
+                onSaveCustomWebhook = { wh -> chatViewModel.saveCustomWebhook(wh) },
+                onDeleteCustomWebhook = chatViewModel::deleteCustomWebhook,
+                onToggleCustomWebhookEnabled = chatViewModel::toggleCustomWebhookEnabled,
+                onTestCustomWebhook = chatViewModel::testCustomWebhook,
+                onClearWebhookTestResult = chatViewModel::clearWebhookTestResult,
+                onDismiss = { showAgentStudio = false },
             )
         }
 
@@ -1180,6 +1246,12 @@ fun ChatWorkspaceScreen(
         )
     }
 
+    // Autonomous Agent Write / Commit / Webhook Approval Dialog
+    val pendingAgentApproval = uiState.pendingAgentApproval
+    if (pendingAgentApproval != null) {
+        AgentActionApprovalDialog(approval = pendingAgentApproval)
+    }
+
     // Secret-Safe mcp.json Import & Export Dialog
     if (showMcpImportExport) {
         val exportedJson = remember(uiState.mcpServers) { chatViewModel.exportMcpServersJson() }
@@ -1225,6 +1297,7 @@ private fun ChatTopHeaderBar(
     onOpenModelPicker: () -> Unit,
     onOpenPersonaStudio: () -> Unit,
     onOpenSkillsStudio: () -> Unit,
+    onOpenAgentStudio: () -> Unit,
     onOpenMcpHub: () -> Unit,
     onToggleMcpTools: () -> Unit,
     onToggleWebSearch: () -> Unit,
@@ -1376,6 +1449,59 @@ private fun ChatTopHeaderBar(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                     ) {
+                        val agentAttached = uiState.activeAgent != null
+                        val agentHighlight = agentAttached || uiState.agentRunState.isActiveRun
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (agentHighlight) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLow
+                            },
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (agentHighlight) {
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onOpenAgentStudio)
+                                .testTag("chat_header_agent_pill"),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.SmartToy,
+                                    contentDescription = "Open Agent Studio",
+                                    tint = if (agentHighlight) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = uiState.activeAgent?.name?.take(14) ?: "Agent",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (agentHighlight) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    ),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+
                         val activeSkillsCount = uiState.activeSkillsForChat.size
                         val stagedSkillsCount = uiState.stagedOneShotSkills.size
                         val skillsHighlight = activeSkillsCount > 0 || stagedSkillsCount > 0

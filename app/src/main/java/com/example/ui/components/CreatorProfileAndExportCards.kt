@@ -635,6 +635,24 @@ fun BackupImportStatusDialog(
                                         style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                                     )
                                 }
+                                if (state.summary.agentsImported > 0) {
+                                    Text(
+                                        text = "• Agent Profiles: ${state.summary.agentsImported}",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                }
+                                if (state.summary.memoriesImported > 0) {
+                                    Text(
+                                        text = "• Agent Memories: ${state.summary.memoriesImported}",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                }
+                                if (state.summary.webhooksImported > 0) {
+                                    Text(
+                                        text = "• Custom Webhooks: ${state.summary.webhooksImported}",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                }
                                 Text(
                                     text = "• Encrypted search index rebuilt",
                                     style = MaterialTheme.typography.bodySmall.copy(

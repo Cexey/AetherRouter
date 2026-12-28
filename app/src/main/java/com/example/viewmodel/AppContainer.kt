@@ -39,6 +39,7 @@ class AppContainer(context: Context) {
     val liveWebFetcher = LiveWebFetcher(okHttpClient)
     val mcpClient = McpJsonRpcClient(okHttpClient, inlineMediaManager)
     val restMediaClient = com.example.network.RestMediaConnectorClient(okHttpClient, inlineMediaManager)
+    val customWebhookClient = com.example.network.CustomWebhookClient(okHttpClient)
     val usageRepository = UsageRepository(okHttpClient)
     val gitHubRepository = GitHubRepository(okHttpClient)
 

@@ -23,6 +23,7 @@ data class ConversationEntity(
     @PrimaryKey val id: String,
     val folderId: String? = null,
     val personaId: String? = null,
+    val activeAgentId: String? = null,
     val providerId: String = "openrouter",
     val mcpToolsEnabled: Boolean = false,
     val enabledMcpServerIdsJson: String = "",
@@ -262,5 +263,64 @@ data class SkillEntity(
     val referencesJson: String = "", // Encrypted JSON array of SkillReferenceDoc
     val isGlobalDefault: Boolean = false,
     val sourceFileName: String = "", // Encrypted via CryptoManager
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "agent_profiles",
+    indices = [Index(value = ["updatedAt"])],
+)
+data class AgentProfileEntity(
+    @PrimaryKey val id: String,
+    val name: String, // Encrypted via CryptoManager
+    val tagline: String = "", // Encrypted via CryptoManager
+    val systemDirective: String = "", // Encrypted via CryptoManager
+    val preferredModelId: String = "",
+    val linkedSkillIdsJson: String = "",
+    val linkedPersonaId: String? = null,
+    val enablePlannerTool: Boolean = true,
+    val enableMemoryTools: Boolean = true,
+    val enableGitHubTools: Boolean = false,
+    val enableVaultSearchTool: Boolean = true,
+    val enableWebSearch: Boolean = true,
+    val enabledMcpServerIdsJson: String = "",
+    val enabledWebhookIdsJson: String = "",
+    val maxAutonomousSteps: Int = 12,
+    val approvalPolicy: String = "AUTO_READ_CONFIRM_WRITE",
+    val memoryScope: String = "GLOBAL_AND_AGENT",
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "agent_memories",
+    indices = [Index(value = ["agentId"]), Index(value = ["updatedAt"])],
+)
+data class AgentMemoryEntity(
+    @PrimaryKey val id: String,
+    val agentId: String? = null, // null = Global memory
+    val category: String = "FACT",
+    val key: String, // Encrypted via CryptoManager
+    val content: String, // Encrypted via CryptoManager
+    val tagsJson: String = "", // Encrypted JSON array of tags
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "agent_webhooks",
+    indices = [Index(value = ["slug"]), Index(value = ["updatedAt"])],
+)
+data class CustomWebhookEntity(
+    @PrimaryKey val id: String,
+    val name: String, // Encrypted via CryptoManager
+    val slug: String,
+    val description: String = "", // Encrypted via CryptoManager
+    val httpMethod: String = "POST",
+    val urlTemplate: String, // Encrypted via CryptoManager
+    val headersJson: String = "", // Encrypted JSON array of WebhookHeaderSpec
+    val bodyTemplate: String = "", // Encrypted via CryptoManager
+    val parametersJson: String = "", // Encrypted JSON array of WebhookParamSpec
+    val isWriteAction: Boolean = true,
+    val isEnabled: Boolean = true,
     val updatedAt: Long = System.currentTimeMillis(),
 )

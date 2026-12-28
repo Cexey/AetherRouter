@@ -168,6 +168,7 @@ class OpenRouterStreamClient(
         clockSnapshot: LiveClockSnapshot,
         use24HourClock: Boolean,
         projectInstructions: String = "",
+        agentRuntimeSystemBlock: String = "",
         skillsSystemBlock: String = "",
         personaSystemBlock: String = "",
         postHistoryInstructions: String = "",
@@ -196,6 +197,7 @@ class OpenRouterStreamClient(
             clockSnapshot = clockSnapshot,
             use24HourClock = use24HourClock,
             projectInstructions = projectInstructions,
+            agentRuntimeSystemBlock = agentRuntimeSystemBlock,
             skillsSystemBlock = skillsSystemBlock,
             personaSystemBlock = personaSystemBlock,
             postHistoryInstructions = postHistoryInstructions,
@@ -510,6 +512,7 @@ class OpenRouterStreamClient(
         clockSnapshot: LiveClockSnapshot,
         use24HourClock: Boolean,
         projectInstructions: String = "",
+        agentRuntimeSystemBlock: String = "",
         skillsSystemBlock: String = "",
         personaSystemBlock: String = "",
         postHistoryInstructions: String = "",
@@ -556,6 +559,10 @@ class OpenRouterStreamClient(
             if (projectInstructions.isNotBlank()) {
                 append("\n\n[Project Instructions]\n")
                 append(projectInstructions.trim())
+            }
+            if (agentRuntimeSystemBlock.isNotBlank()) {
+                append("\n\n")
+                append(agentRuntimeSystemBlock.trim())
             }
             if (skillsSystemBlock.isNotBlank()) {
                 append("\n\n")

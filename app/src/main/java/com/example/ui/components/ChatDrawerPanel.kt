@@ -41,6 +41,7 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PermMedia
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -91,6 +92,9 @@ fun ChatDrawerBody(
     onOpenSkillsStudio: () -> Unit = {},
     skillsCount: Int = 0,
     activeSkillsCount: Int = 0,
+    onOpenAgentStudio: () -> Unit = {},
+    agentsCount: Int = 0,
+    activeAgentName: String? = null,
     onOpenMcpHub: () -> Unit,
     onOpenModelCompare: () -> Unit = {},
     onOpenWebSampler: () -> Unit = {},
@@ -475,6 +479,39 @@ fun ChatDrawerBody(
             val pillColors = aetherSlateButtonColors()
             val pillBorder = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             val tealAccent = MaterialTheme.colorScheme.secondary
+
+            OutlinedButton(
+                onClick = onOpenAgentStudio,
+                colors = pillColors,
+                border = if (!activeAgentName.isNullOrBlank()) {
+                    BorderStroke(1.2.dp, cobaltAccent.copy(alpha = 0.75f))
+                } else {
+                    pillBorder
+                },
+                contentPadding = drawerPillPadding,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("drawer_agent_studio_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.SmartToy,
+                    contentDescription = null,
+                    tint = cobaltAccent,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = when {
+                        !activeAgentName.isNullOrBlank() -> "Agent: $activeAgentName"
+                        agentsCount > 0 -> "Agent Studio ($agentsCount)"
+                        else -> "Agent Studio (Autonomous)"
+                    },
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
 
             OutlinedButton(
                 onClick = onOpenSkillsStudio,

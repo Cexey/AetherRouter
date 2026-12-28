@@ -25,7 +25,7 @@ jobs:
             VERSION_NAME="${TAG_VERSION}"
           else
             VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)
-            VERSION_NAME="${VERSION_NAME:-2.0.0}"
+            VERSION_NAME="${VERSION_NAME:-2.1.0}"
           fi
           echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
           echo "Building AetherRouter v${VERSION_NAME}"
@@ -63,6 +63,15 @@ jobs:
             exit 1
           fi
           keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "Owner:|SHA256:"
+
+      - name: Run Unit & Robolectric Tests
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x gradlew
+            ./gradlew :app:testDebugUnitTest
+          else
+            gradle :app:testDebugUnitTest
+          fi
 
       - name: Build Debug APK
         run: |

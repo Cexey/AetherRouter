@@ -1,6 +1,6 @@
 {
   "name": "AetherRouter",
-  "description": "Customizable offline-first Android client for OpenRouter with live web search, encrypted local Room storage, rich media/document uploads, SillyTavern cards, MCP tools, voice mode, and Material 3 Expressive customization.",
+  "description": "Customizable offline-first Android AI workspace for OpenRouter and OpenAI-compatible providers featuring Autonomous Agent Mode with visual step planning, encrypted long-term memory, custom REST webhooks, Skills Studio (SKILL.md), Media Creations Studio, MCP tools, GitHub Studio, and AES-256-GCM encrypted Room v8 storage.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -4,10 +4,13 @@ import androidx.room.withTransaction
 import com.example.core.CryptoManager
 import com.example.core.ImportedVaultBundle
 import com.example.data.local.AetherDatabase
+import com.example.data.local.AgentMemoryEntity
+import com.example.data.local.AgentProfileEntity
 import com.example.data.local.CachedModelEntity
 import com.example.data.local.ConversationEntity
 import com.example.data.local.CustomLlmProviderEntity
 import com.example.data.local.CustomStickerEntity
+import com.example.data.local.CustomWebhookEntity
 import com.example.data.local.FolderEntity
 import com.example.data.local.GlobalLorebookEntity
 import com.example.data.local.McpServerEntity
@@ -19,12 +22,18 @@ import com.example.data.local.SamplerPresetEntity
 import com.example.data.local.SkillEntity
 import com.example.data.local.SlashPromptTemplateEntity
 import com.example.data.local.VaultApiKeyEntity
+import com.example.data.model.AgentApprovalPolicy
+import com.example.data.model.AgentMemoryCategory
+import com.example.data.model.AgentMemoryEntry
+import com.example.data.model.AgentMemoryScope
+import com.example.data.model.AgentProfile
 import com.example.data.model.AttachmentKind
 import com.example.data.model.ChatAttachment
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
 import com.example.data.model.CustomLlmProvider
 import com.example.data.model.CustomSticker
+import com.example.data.model.CustomWebhookTool
 import com.example.data.model.Folder
 import com.example.data.model.GlobalLorebook
 import com.example.data.model.InlineMediaAsset
@@ -51,6 +60,8 @@ import com.example.data.model.UrlCitation
 import com.example.data.model.VaultApiKey
 import com.example.data.model.WebSearchEngine
 import com.example.data.model.WebSearchMode
+import com.example.data.model.WebhookHeaderSpec
+import com.example.data.model.WebhookParamSpec
 import com.example.network.OpenRouterApiService
 import com.example.network.OpenRouterNetworkFactory
 import kotlinx.coroutines.Dispatchers
@@ -69,6 +80,9 @@ data class VaultImportSummary(
     val conversationsImported: Int,
     val messagesImported: Int,
     val skillsImported: Int = 0,
+    val agentsImported: Int = 0,
+    val memoriesImported: Int = 0,
+    val webhooksImported: Int = 0,
     val firstConversationId: String? = null,
 )
 
@@ -138,6 +152,9 @@ class VaultRepository(
     private val restMediaConnectorDao = database.restMediaConnectorDao()
     private val mediaCreationDao = database.mediaCreationDao()
     private val skillDao = database.skillDao()
+    private val agentProfileDao = database.agentProfileDao()
+    private val agentMemoryDao = database.agentMemoryDao()
+    private val customWebhookDao = database.customWebhookDao()
 
     val searchIndex = EncryptedSearchIndex()
 
@@ -528,6 +545,7 @@ class VaultRepository(
         title: String = "New Conversation",
         folderId: String? = null,
         personaId: String? = null,
+        activeAgentId: String? = null,
         mcpToolsEnabled: Boolean = false,
         enabledMcpServerIds: List<String> = emptyList(),
         fallbackModelIds: List<String> = emptyList(),
@@ -551,6 +569,7 @@ class VaultRepository(
             id = UUID.randomUUID().toString(),
             folderId = folderId,
             personaId = personaId,
+            activeAgentId = activeAgentId,
             providerId = providerId.ifBlank { "openrouter" },
             mcpToolsEnabled = mcpToolsEnabled,
             enabledMcpServerIds = enabledMcpServerIds,
@@ -649,7 +668,18 @@ class VaultRepository(
         val convs = conversationDao.getAllConversationsOnce().map { it.toDomain() }
         val msgs = messageDao.getAllMessagesOnce().map { it.toDomain() }
         val skills = skillDao.getAllSkillsOnce().map { it.toDomain() }
-        ImportedVaultBundle(folders = folders, conversations = convs, messages = msgs, skills = skills)
+        val agents = agentProfileDao.getAllAgentsOnce().map { it.toDomain() }
+        val memories = agentMemoryDao.getAllMemoriesOnce().map { it.toDomain() }
+        val webhooks = customWebhookDao.getAllWebhooksOnce().map { it.toDomain() }
+        ImportedVaultBundle(
+            folders = folders,
+            conversations = convs,
+            messages = msgs,
+            skills = skills,
+            agentProfiles = agents,
+            agentMemories = memories,
+            customWebhooks = webhooks,
+        )
     }
 
     suspend fun importVaultBundle(bundle: ImportedVaultBundle): Int =
@@ -662,6 +692,9 @@ class VaultRepository(
                 val knownFolderIds = folderDao.getAllFolderIdsOnce().toSet()
 
                 bundle.skills.forEach { skillDao.upsertSkill(it.toEntity()) }
+                bundle.agentProfiles.forEach { agentProfileDao.upsertAgent(it.toEntity()) }
+                bundle.agentMemories.forEach { agentMemoryDao.upsertMemory(it.toEntity()) }
+                bundle.customWebhooks.forEach { customWebhookDao.upsertWebhook(it.toEntity()) }
 
                 val importedConvIds = LinkedHashSet<String>()
                 var firstConvId: String? = null
@@ -700,6 +733,9 @@ class VaultRepository(
                     conversationsImported = bundle.conversations.size + synthesizedConvCount,
                     messagesImported = bundle.messages.size,
                     skillsImported = bundle.skills.size,
+                    agentsImported = bundle.agentProfiles.size,
+                    memoriesImported = bundle.agentMemories.size,
+                    webhooksImported = bundle.customWebhooks.size,
                     firstConversationId = firstConvId,
                 )
             }
@@ -709,6 +745,125 @@ class VaultRepository(
             warmSearchIndex()
             summary
         }
+
+    // --- Autonomous Agent Profiles, Encrypted Long-Term Memories & Custom REST Webhooks ---
+
+    fun observeAgentProfiles(): Flow<List<AgentProfile>> =
+        agentProfileDao.observeAllAgents()
+            .map { entities -> entities.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
+
+    suspend fun getAgentProfilesOnce(): List<AgentProfile> = withContext(Dispatchers.Default) {
+        agentProfileDao.getAllAgentsOnce().map { it.toDomain() }
+    }
+
+    suspend fun getAgentProfileById(id: String): AgentProfile? = withContext(Dispatchers.Default) {
+        agentProfileDao.getAgentById(id)?.toDomain()
+    }
+
+    suspend fun upsertAgentProfile(profile: AgentProfile) = withContext(Dispatchers.Default) {
+        agentProfileDao.upsertAgent(profile.copy(updatedAt = System.currentTimeMillis()).toEntity())
+    }
+
+    suspend fun deleteAgentProfile(agentId: String) = withContext(Dispatchers.Default) {
+        val convs = conversationDao.getAllConversationsOnce()
+        for (c in convs) {
+            if (c.activeAgentId == agentId) {
+                conversationDao.updateConversation(c.copy(activeAgentId = null))
+            }
+        }
+        agentProfileDao.deleteAgentById(agentId)
+    }
+
+    fun observeAgentMemories(): Flow<List<AgentMemoryEntry>> =
+        agentMemoryDao.observeAllMemories()
+            .map { entities -> entities.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
+
+    suspend fun getAgentMemoriesOnce(): List<AgentMemoryEntry> = withContext(Dispatchers.Default) {
+        agentMemoryDao.getAllMemoriesOnce().map { it.toDomain() }
+    }
+
+    suspend fun recallMemoriesForAgent(
+        agentId: String?,
+        scope: AgentMemoryScope,
+        query: String = "",
+        limit: Int = 20,
+    ): List<AgentMemoryEntry> = withContext(Dispatchers.Default) {
+        val all = agentMemoryDao.getAllMemoriesOnce().map { it.toDomain() }
+        val scoped = when (scope) {
+            AgentMemoryScope.AGENT_ONLY -> all.filter { it.agentId == agentId && agentId != null }
+            AgentMemoryScope.GLOBAL_AND_AGENT -> all.filter { it.agentId == null || it.agentId == agentId }
+        }
+        val needle = query.trim().lowercase()
+        val matched = if (needle.isEmpty()) {
+            scoped
+        } else {
+            val tokens = needle.split(Regex("\\s+")).filter { it.length >= 2 }
+            scoped.filter { entry ->
+                val haystack = "${entry.key} ${entry.content} ${entry.category.label} ${entry.tags.joinToString(" ")}".lowercase()
+                haystack.contains(needle) || (tokens.isNotEmpty() && tokens.any { haystack.contains(it) })
+            }
+        }
+        matched.take(limit.coerceIn(1, 50))
+    }
+
+    suspend fun upsertAgentMemory(entry: AgentMemoryEntry): AgentMemoryEntry = withContext(Dispatchers.Default) {
+        val now = System.currentTimeMillis()
+        // If saving by identical key+scope, update existing entry cleanly rather than duplicating
+        val existing = agentMemoryDao.getAllMemoriesOnce()
+            .map { it.toDomain() }
+            .firstOrNull {
+                it.id == entry.id ||
+                    (it.agentId == entry.agentId && it.key.equals(entry.key.trim(), ignoreCase = true))
+            }
+        val toSave = if (existing != null && existing.id != entry.id) {
+            entry.copy(id = existing.id, createdAt = existing.createdAt, updatedAt = now)
+        } else {
+            entry.copy(updatedAt = now)
+        }
+        agentMemoryDao.upsertMemory(toSave.toEntity())
+        toSave
+    }
+
+    suspend fun deleteAgentMemory(memoryId: String) = withContext(Dispatchers.IO) {
+        agentMemoryDao.deleteMemoryById(memoryId)
+    }
+
+    suspend fun deleteAgentMemoryByKey(key: String, agentId: String?): Boolean = withContext(Dispatchers.Default) {
+        val match = agentMemoryDao.getAllMemoriesOnce()
+            .map { it.toDomain() }
+            .firstOrNull {
+                it.key.equals(key.trim(), ignoreCase = true) && (it.agentId == agentId || it.agentId == null)
+            } ?: return@withContext false
+        agentMemoryDao.deleteMemoryById(match.id)
+        true
+    }
+
+    fun observeCustomWebhooks(): Flow<List<CustomWebhookTool>> =
+        customWebhookDao.observeAllWebhooks()
+            .map { entities -> entities.map { it.toDomain() } }
+            .flowOn(Dispatchers.Default)
+
+    suspend fun getCustomWebhooksOnce(): List<CustomWebhookTool> = withContext(Dispatchers.Default) {
+        customWebhookDao.getAllWebhooksOnce().map { it.toDomain() }
+    }
+
+    suspend fun upsertCustomWebhook(webhook: CustomWebhookTool) = withContext(Dispatchers.Default) {
+        customWebhookDao.upsertWebhook(webhook.copy(updatedAt = System.currentTimeMillis()).toEntity())
+    }
+
+    suspend fun deleteCustomWebhook(webhookId: String) = withContext(Dispatchers.Default) {
+        val agents = agentProfileDao.getAllAgentsOnce().map { it.toDomain() }
+        for (agent in agents) {
+            if (webhookId in agent.enabledWebhookIds) {
+                agentProfileDao.upsertAgent(
+                    agent.copy(enabledWebhookIds = agent.enabledWebhookIds.filterNot { it == webhookId }).toEntity(),
+                )
+            }
+        }
+        customWebhookDao.deleteWebhookById(webhookId)
+    }
 
     suspend fun warmSearchIndex() = withContext(Dispatchers.IO) {
         val convs = conversationDao.getAllConversationsOnce()
@@ -825,6 +980,7 @@ class VaultRepository(
         id = id,
         folderId = folderId,
         personaId = personaId,
+        activeAgentId = activeAgentId,
         providerId = providerId.ifBlank { "openrouter" },
         mcpToolsEnabled = mcpToolsEnabled,
         enabledMcpServerIds = parseStringListJson(enabledMcpServerIdsJson),
@@ -857,6 +1013,7 @@ class VaultRepository(
         id = id,
         folderId = folderId,
         personaId = personaId,
+        activeAgentId = activeAgentId,
         providerId = providerId.ifBlank { "openrouter" },
         mcpToolsEnabled = mcpToolsEnabled,
         enabledMcpServerIdsJson = serializeStringListJson(enabledMcpServerIds),
@@ -1767,6 +1924,179 @@ class VaultRepository(
             }
             map
         }.getOrDefault(emptyMap())
+    }
+
+    private fun AgentProfileEntity.toDomain() = AgentProfile(
+        id = id,
+        name = cryptoManager.decrypt(name).ifBlank { "Agent" },
+        tagline = cryptoManager.decrypt(tagline),
+        systemDirective = cryptoManager.decrypt(systemDirective),
+        preferredModelId = preferredModelId,
+        linkedSkillIds = parseStringListJson(linkedSkillIdsJson),
+        linkedPersonaId = linkedPersonaId,
+        enablePlannerTool = enablePlannerTool,
+        enableMemoryTools = enableMemoryTools,
+        enableGitHubTools = enableGitHubTools,
+        enableVaultSearchTool = enableVaultSearchTool,
+        enableWebSearch = enableWebSearch,
+        enabledMcpServerIds = parseStringListJson(enabledMcpServerIdsJson),
+        enabledWebhookIds = parseStringListJson(enabledWebhookIdsJson),
+        maxAutonomousSteps = maxAutonomousSteps.coerceIn(3, 25),
+        approvalPolicy = AgentApprovalPolicy.fromStored(approvalPolicy),
+        memoryScope = AgentMemoryScope.fromStored(memoryScope),
+        updatedAt = updatedAt,
+    )
+
+    private fun AgentProfile.toEntity() = AgentProfileEntity(
+        id = id,
+        name = cryptoManager.encrypt(name),
+        tagline = cryptoManager.encrypt(tagline),
+        systemDirective = cryptoManager.encrypt(systemDirective),
+        preferredModelId = preferredModelId,
+        linkedSkillIdsJson = serializeStringListJson(linkedSkillIds),
+        linkedPersonaId = linkedPersonaId,
+        enablePlannerTool = enablePlannerTool,
+        enableMemoryTools = enableMemoryTools,
+        enableGitHubTools = enableGitHubTools,
+        enableVaultSearchTool = enableVaultSearchTool,
+        enableWebSearch = enableWebSearch,
+        enabledMcpServerIdsJson = serializeStringListJson(enabledMcpServerIds),
+        enabledWebhookIdsJson = serializeStringListJson(enabledWebhookIds),
+        maxAutonomousSteps = maxAutonomousSteps.coerceIn(3, 25),
+        approvalPolicy = approvalPolicy.name,
+        memoryScope = memoryScope.name,
+        updatedAt = updatedAt,
+    )
+
+    private fun AgentMemoryEntity.toDomain() = AgentMemoryEntry(
+        id = id,
+        agentId = agentId,
+        category = AgentMemoryCategory.fromStored(category),
+        key = cryptoManager.decrypt(key).ifBlank { "note" },
+        content = cryptoManager.decrypt(content),
+        tags = parseStringListJson(cryptoManager.decrypt(tagsJson)),
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+    )
+
+    private fun AgentMemoryEntry.toEntity() = AgentMemoryEntity(
+        id = id,
+        agentId = agentId,
+        category = category.name,
+        key = cryptoManager.encrypt(key),
+        content = cryptoManager.encrypt(content),
+        tagsJson = cryptoManager.encrypt(serializeStringListJson(tags)),
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+    )
+
+    private fun CustomWebhookEntity.toDomain() = CustomWebhookTool(
+        id = id,
+        name = cryptoManager.decrypt(name).ifBlank { slug },
+        slug = slug,
+        description = cryptoManager.decrypt(description),
+        httpMethod = httpMethod.ifBlank { "POST" },
+        urlTemplate = cryptoManager.decrypt(urlTemplate),
+        headers = parseWebhookHeadersJson(cryptoManager.decrypt(headersJson)),
+        bodyTemplate = cryptoManager.decrypt(bodyTemplate),
+        parameters = parseWebhookParamsJson(cryptoManager.decrypt(parametersJson)),
+        isWriteAction = isWriteAction,
+        isEnabled = isEnabled,
+        updatedAt = updatedAt,
+    )
+
+    private fun CustomWebhookTool.toEntity() = CustomWebhookEntity(
+        id = id,
+        name = cryptoManager.encrypt(name),
+        slug = slug,
+        description = cryptoManager.encrypt(description),
+        httpMethod = normalizedMethod(),
+        urlTemplate = cryptoManager.encrypt(urlTemplate),
+        headersJson = cryptoManager.encrypt(serializeWebhookHeadersJson(headers)),
+        bodyTemplate = cryptoManager.encrypt(bodyTemplate),
+        parametersJson = cryptoManager.encrypt(serializeWebhookParamsJson(parameters)),
+        isWriteAction = isWriteAction,
+        isEnabled = isEnabled,
+        updatedAt = updatedAt,
+    )
+
+    private fun serializeWebhookHeadersJson(headers: List<WebhookHeaderSpec>): String {
+        if (headers.isEmpty()) return ""
+        return JSONArray().apply {
+            headers.forEach { h ->
+                put(
+                    JSONObject().apply {
+                        put("name", h.name)
+                        put("value", h.value)
+                        put("vaultKeyId", h.vaultKeyId ?: JSONObject.NULL)
+                        put("useBearerPrefix", h.useBearerPrefix)
+                    },
+                )
+            }
+        }.toString()
+    }
+
+    private fun parseWebhookHeadersJson(raw: String): List<WebhookHeaderSpec> {
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val name = o.optString("name").trim()
+                    if (name.isNotBlank()) {
+                        val keyId = if (o.isNull("vaultKeyId")) null else o.optString("vaultKeyId").trim().ifBlank { null }
+                        add(
+                            WebhookHeaderSpec(
+                                name = name,
+                                value = o.optString("value", ""),
+                                vaultKeyId = keyId,
+                                useBearerPrefix = o.optBoolean("useBearerPrefix", true),
+                            ),
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun serializeWebhookParamsJson(params: List<WebhookParamSpec>): String {
+        if (params.isEmpty()) return ""
+        return JSONArray().apply {
+            params.forEach { p ->
+                put(
+                    JSONObject().apply {
+                        put("name", p.name)
+                        put("type", p.type)
+                        put("description", p.description)
+                        put("required", p.required)
+                    },
+                )
+            }
+        }.toString()
+    }
+
+    private fun parseWebhookParamsJson(raw: String): List<WebhookParamSpec> {
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val name = o.optString("name").trim()
+                    if (name.isNotBlank()) {
+                        add(
+                            WebhookParamSpec(
+                                name = name,
+                                type = o.optString("type", "string").ifBlank { "string" },
+                                description = o.optString("description", ""),
+                                required = o.optBoolean("required", true),
+                            ),
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun starterModels(now: Long): List<ModelInfo> = listOf(

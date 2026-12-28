@@ -280,6 +280,7 @@ data class Conversation(
     val id: String,
     val folderId: String? = null,
     val personaId: String? = null,
+    val activeAgentId: String? = null,
     val providerId: String = "openrouter",
     val mcpToolsEnabled: Boolean = false,
     val enabledMcpServerIds: List<String> = emptyList(),

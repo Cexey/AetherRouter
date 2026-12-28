@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
@@ -255,6 +256,7 @@ sealed class SlashCommandEntry(
     data object CompareModels : SlashCommandEntry("/compare", "Compare 2 Models", "Stream one prompt to two models side-by-side", Icons.Outlined.CompareArrows)
     data object OpenPersonas : SlashCommandEntry("/persona", "Persona & Lorebooks", "Open SillyTavern Persona & Shared Lorebook Studio", Icons.Outlined.Face)
     data object OpenSkills : SlashCommandEntry("/skills", "Skills Studio (SKILL.md)", "Manage, create, upload & toggle SKILL.md modules", Icons.Outlined.Bolt)
+    data object OpenAgents : SlashCommandEntry("/agent", "Agent Studio", "Run autonomous Agent Mode, Memory Vault & REST Webhooks", Icons.Outlined.SmartToy)
     data object CompressContext : SlashCommandEntry("/compress", "Compress Context", "Summarize earlier turns to free up context window", Icons.Outlined.Compress)
     data object NewChat : SlashCommandEntry("/new", "New Conversation", "Start a clean conversation thread", Icons.Outlined.Add)
     data object ClearChat : SlashCommandEntry("/clear", "Clear Messages", "Clear messages in this conversation", Icons.Outlined.DeleteOutline)
@@ -309,6 +311,7 @@ fun SlashCommandPalette(
             SlashCommandEntry.CompareModels,
             SlashCommandEntry.OpenPersonas,
             SlashCommandEntry.OpenSkills,
+            SlashCommandEntry.OpenAgents,
             SlashCommandEntry.CompressContext,
             SlashCommandEntry.NewChat,
             SlashCommandEntry.ClearChat,

@@ -24,8 +24,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         RestMediaConnectorEntity::class,
         MediaCreationEntity::class,
         SkillEntity::class,
+        AgentProfileEntity::class,
+        AgentMemoryEntity::class,
+        CustomWebhookEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class AetherDatabase : RoomDatabase() {
@@ -44,6 +47,9 @@ abstract class AetherDatabase : RoomDatabase() {
     abstract fun restMediaConnectorDao(): RestMediaConnectorDao
     abstract fun mediaCreationDao(): MediaCreationDao
     abstract fun skillDao(): SkillDao
+    abstract fun agentProfileDao(): AgentProfileDao
+    abstract fun agentMemoryDao(): AgentMemoryDao
+    abstract fun customWebhookDao(): CustomWebhookDao
 
     companion object {
         private val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -279,6 +285,76 @@ abstract class AetherDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `conversations` ADD COLUMN `activeAgentId` TEXT")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `agent_profiles` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `tagline` TEXT NOT NULL,
+                        `systemDirective` TEXT NOT NULL,
+                        `preferredModelId` TEXT NOT NULL,
+                        `linkedSkillIdsJson` TEXT NOT NULL,
+                        `linkedPersonaId` TEXT,
+                        `enablePlannerTool` INTEGER NOT NULL,
+                        `enableMemoryTools` INTEGER NOT NULL,
+                        `enableGitHubTools` INTEGER NOT NULL,
+                        `enableVaultSearchTool` INTEGER NOT NULL,
+                        `enableWebSearch` INTEGER NOT NULL,
+                        `enabledMcpServerIdsJson` TEXT NOT NULL,
+                        `enabledWebhookIdsJson` TEXT NOT NULL,
+                        `maxAutonomousSteps` INTEGER NOT NULL,
+                        `approvalPolicy` TEXT NOT NULL,
+                        `memoryScope` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_agent_profiles_updatedAt` ON `agent_profiles` (`updatedAt`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `agent_memories` (
+                        `id` TEXT NOT NULL,
+                        `agentId` TEXT,
+                        `category` TEXT NOT NULL,
+                        `key` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `tagsJson` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_agent_memories_agentId` ON `agent_memories` (`agentId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_agent_memories_updatedAt` ON `agent_memories` (`updatedAt`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `agent_webhooks` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `slug` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `httpMethod` TEXT NOT NULL,
+                        `urlTemplate` TEXT NOT NULL,
+                        `headersJson` TEXT NOT NULL,
+                        `bodyTemplate` TEXT NOT NULL,
+                        `parametersJson` TEXT NOT NULL,
+                        `isWriteAction` INTEGER NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_agent_webhooks_slug` ON `agent_webhooks` (`slug`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_agent_webhooks_updatedAt` ON `agent_webhooks` (`updatedAt`)")
+            }
+        }
+
         @Volatile
         private var INSTANCE: AetherDatabase? = null
 
@@ -296,6 +372,7 @@ abstract class AetherDatabase : RoomDatabase() {
                         MIGRATION_4_5,
                         MIGRATION_5_6,
                         MIGRATION_6_7,
+                        MIGRATION_7_8,
                     )
                     .fallbackToDestructiveMigration(dropAllTables = false)
                     .build()

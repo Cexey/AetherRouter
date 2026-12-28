@@ -6,10 +6,16 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.core.content.FileProvider
+import com.example.data.model.AgentApprovalPolicy
+import com.example.data.model.AgentMemoryCategory
+import com.example.data.model.AgentMemoryEntry
+import com.example.data.model.AgentMemoryScope
+import com.example.data.model.AgentProfile
 import com.example.data.model.AttachmentKind
 import com.example.data.model.ChatAttachment
 import com.example.data.model.ChatMessage
 import com.example.data.model.Conversation
+import com.example.data.model.CustomWebhookTool
 import com.example.data.model.ExportFormat
 import com.example.data.model.Folder
 import com.example.data.model.InlineMediaAsset
@@ -22,6 +28,8 @@ import com.example.data.model.ToolExecutionMeta
 import com.example.data.model.UrlCitation
 import com.example.data.model.WebSearchEngine
 import com.example.data.model.WebSearchMode
+import com.example.data.model.WebhookHeaderSpec
+import com.example.data.model.WebhookParamSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -61,6 +69,9 @@ data class ImportedVaultBundle(
     val conversations: List<Conversation>,
     val messages: List<ChatMessage>,
     val skills: List<SkillDocument> = emptyList(),
+    val agentProfiles: List<AgentProfile> = emptyList(),
+    val agentMemories: List<AgentMemoryEntry> = emptyList(),
+    val customWebhooks: List<CustomWebhookTool> = emptyList(),
     val sourceFormatLabel: String = "",
     val sourceFileName: String = "",
 )
@@ -75,7 +86,7 @@ class ExportManager(
 ) {
     companion object {
         private const val VAULT_MAGIC = "AETHER_ORVAULT_V1"
-        private const val VAULT_PAYLOAD_VERSION = 3
+        private const val VAULT_PAYLOAD_VERSION = 4
         private const val PBKDF2_ITERATIONS = 120_000
         private const val DEFAULT_IMPORT_MODEL = "anthropic/claude-sonnet-4"
 
@@ -175,6 +186,9 @@ class ExportManager(
         messages: List<ChatMessage>,
         passphrase: String = "",
         skills: List<SkillDocument> = emptyList(),
+        agentProfiles: List<AgentProfile> = emptyList(),
+        agentMemories: List<AgentMemoryEntry> = emptyList(),
+        customWebhooks: List<CustomWebhookTool> = emptyList(),
     ): String {
         val innerJson = JSONObject().apply {
             put("version", VAULT_PAYLOAD_VERSION)
@@ -183,6 +197,9 @@ class ExportManager(
             put("conversations", JSONArray().apply { conversations.forEach { put(conversationToJson(it)) } })
             put("messages", JSONArray().apply { messages.forEach { put(messageToJson(it)) } })
             put("skills", JSONArray().apply { skills.forEach { put(skillToJson(it)) } })
+            put("agentProfiles", JSONArray().apply { agentProfiles.forEach { put(agentProfileToJson(it)) } })
+            put("agentMemories", JSONArray().apply { agentMemories.forEach { put(agentMemoryToJson(it)) } })
+            put("customWebhooks", JSONArray().apply { customWebhooks.forEach { put(customWebhookToJson(it)) } })
         }.toString()
 
         val envelope = JSONObject().apply {
@@ -497,7 +514,7 @@ class ExportManager(
                     put("messages", msgArr)
                 }
             }
-            root.has("conversations") || root.has("messages") || root.has("folders") || root.has("skills") -> {
+            root.has("conversations") || root.has("messages") || root.has("folders") || root.has("skills") || root.has("agentProfiles") || root.has("agentMemories") || root.has("customWebhooks") -> {
                 formatLabel = "Vault JSON (.json)"
                 root
             }
@@ -544,6 +561,33 @@ class ExportManager(
             }
         }
 
+        val agentProfiles = mutableListOf<AgentProfile>()
+        val agentsArr = payloadJson.optJSONArray("agentProfiles")
+        if (agentsArr != null) {
+            for (i in 0 until agentsArr.length()) {
+                val obj = agentsArr.optJSONObject(i) ?: continue
+                agentProfiles.add(jsonToAgentProfile(obj))
+            }
+        }
+
+        val agentMemories = mutableListOf<AgentMemoryEntry>()
+        val memoriesArr = payloadJson.optJSONArray("agentMemories")
+        if (memoriesArr != null) {
+            for (i in 0 until memoriesArr.length()) {
+                val obj = memoriesArr.optJSONObject(i) ?: continue
+                agentMemories.add(jsonToAgentMemory(obj))
+            }
+        }
+
+        val customWebhooks = mutableListOf<CustomWebhookTool>()
+        val webhooksArr = payloadJson.optJSONArray("customWebhooks")
+        if (webhooksArr != null) {
+            for (i in 0 until webhooksArr.length()) {
+                val obj = webhooksArr.optJSONObject(i) ?: continue
+                customWebhooks.add(jsonToCustomWebhook(obj))
+            }
+        }
+
         // If messages exist without a parent conversation object, synthesize one so FK constraints hold
         if (convs.isEmpty() && msgs.isNotEmpty()) {
             val synthesizedConvId = msgs.first().conversationId
@@ -558,10 +602,10 @@ class ExportManager(
             )
         }
 
-        if (folders.isEmpty() && convs.isEmpty() && msgs.isEmpty() && skills.isEmpty()) {
+        if (folders.isEmpty() && convs.isEmpty() && msgs.isEmpty() && skills.isEmpty() && agentProfiles.isEmpty() && agentMemories.isEmpty() && customWebhooks.isEmpty()) {
             throw BackupImportException(
                 code = BackupImportErrorCode.EMPTY_FILE,
-                message = "Backup decoded successfully, but contained 0 conversations, messages, folders, or skills.",
+                message = "Backup decoded successfully, but contained 0 conversations, messages, folders, skills, or agents.",
             )
         }
 
@@ -570,6 +614,9 @@ class ExportManager(
             conversations = convs,
             messages = msgs,
             skills = skills,
+            agentProfiles = agentProfiles,
+            agentMemories = agentMemories,
+            customWebhooks = customWebhooks,
             sourceFormatLabel = formatLabel,
             sourceFileName = fileName,
         )
@@ -911,6 +958,7 @@ class ExportManager(
         put("id", c.id)
         put("folderId", c.folderId ?: JSONObject.NULL)
         put("personaId", c.personaId ?: JSONObject.NULL)
+        put("activeAgentId", c.activeAgentId ?: JSONObject.NULL)
         put("providerId", c.providerId)
         put("mcpToolsEnabled", c.mcpToolsEnabled)
         put("enabledMcpServerIds", JSONArray().apply { c.enabledMcpServerIds.forEach { put(it) } })
@@ -942,6 +990,7 @@ class ExportManager(
         id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
         folderId = o.optNullableString("folderId"),
         personaId = o.optNullableString("personaId"),
+        activeAgentId = o.optNullableString("activeAgentId"),
         providerId = o.optString("providerId", "openrouter").ifBlank { "openrouter" },
         mcpToolsEnabled = o.optBoolean("mcpToolsEnabled", false),
         enabledMcpServerIds = o.optStringList("enabledMcpServerIds"),
@@ -1022,6 +1071,170 @@ class ExportManager(
             bundledReferences = refs,
             isGlobalDefault = o.optBoolean("isGlobalDefault", false),
             sourceFileName = o.optString("sourceFileName", ""),
+            updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun agentProfileToJson(a: AgentProfile) = JSONObject().apply {
+        put("id", a.id)
+        put("name", a.name)
+        put("tagline", a.tagline)
+        put("systemDirective", a.systemDirective)
+        put("preferredModelId", a.preferredModelId)
+        put("linkedSkillIds", JSONArray().apply { a.linkedSkillIds.forEach { put(it) } })
+        put("linkedPersonaId", a.linkedPersonaId ?: JSONObject.NULL)
+        put("enablePlannerTool", a.enablePlannerTool)
+        put("enableMemoryTools", a.enableMemoryTools)
+        put("enableGitHubTools", a.enableGitHubTools)
+        put("enableVaultSearchTool", a.enableVaultSearchTool)
+        put("enableWebSearch", a.enableWebSearch)
+        put("enabledMcpServerIds", JSONArray().apply { a.enabledMcpServerIds.forEach { put(it) } })
+        put("enabledWebhookIds", JSONArray().apply { a.enabledWebhookIds.forEach { put(it) } })
+        put("maxAutonomousSteps", a.maxAutonomousSteps)
+        put("approvalPolicy", a.approvalPolicy.name)
+        put("memoryScope", a.memoryScope.name)
+        put("updatedAt", a.updatedAt)
+    }
+
+    private fun jsonToAgentProfile(o: JSONObject) = AgentProfile(
+        id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+        name = o.optString("name", "Imported Agent").ifBlank { "Imported Agent" },
+        tagline = o.optString("tagline", ""),
+        systemDirective = o.optString("systemDirective", ""),
+        preferredModelId = o.optString("preferredModelId", ""),
+        linkedSkillIds = o.optStringList("linkedSkillIds"),
+        linkedPersonaId = o.optNullableString("linkedPersonaId"),
+        enablePlannerTool = o.optBoolean("enablePlannerTool", true),
+        enableMemoryTools = o.optBoolean("enableMemoryTools", true),
+        enableGitHubTools = o.optBoolean("enableGitHubTools", false),
+        enableVaultSearchTool = o.optBoolean("enableVaultSearchTool", true),
+        enableWebSearch = o.optBoolean("enableWebSearch", true),
+        enabledMcpServerIds = o.optStringList("enabledMcpServerIds"),
+        enabledWebhookIds = o.optStringList("enabledWebhookIds"),
+        maxAutonomousSteps = o.optInt("maxAutonomousSteps", 12).coerceIn(3, 25),
+        approvalPolicy = AgentApprovalPolicy.fromStored(o.optString("approvalPolicy")),
+        memoryScope = AgentMemoryScope.fromStored(o.optString("memoryScope")),
+        updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
+    )
+
+    private fun agentMemoryToJson(m: AgentMemoryEntry) = JSONObject().apply {
+        put("id", m.id)
+        put("agentId", m.agentId ?: JSONObject.NULL)
+        put("category", m.category.name)
+        put("key", m.key)
+        put("content", m.content)
+        put("tags", JSONArray().apply { m.tags.forEach { put(it) } })
+        put("createdAt", m.createdAt)
+        put("updatedAt", m.updatedAt)
+    }
+
+    private fun jsonToAgentMemory(o: JSONObject) = AgentMemoryEntry(
+        id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+        agentId = o.optNullableString("agentId"),
+        category = AgentMemoryCategory.fromStored(o.optString("category")),
+        key = o.optString("key", "note").ifBlank { "note" },
+        content = o.optString("content", ""),
+        tags = o.optStringList("tags"),
+        createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+        updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
+    )
+
+    private fun customWebhookToJson(w: CustomWebhookTool) = JSONObject().apply {
+        put("id", w.id)
+        put("name", w.name)
+        put("slug", w.slug)
+        put("description", w.description)
+        put("httpMethod", w.httpMethod)
+        put("urlTemplate", w.urlTemplate)
+        put(
+            "headers",
+            JSONArray().apply {
+                w.headers.forEach { h ->
+                    put(
+                        JSONObject().apply {
+                            put("name", h.name)
+                            put("value", h.value)
+                            put("vaultKeyId", h.vaultKeyId ?: JSONObject.NULL)
+                            put("useBearerPrefix", h.useBearerPrefix)
+                        },
+                    )
+                }
+            },
+        )
+        put("bodyTemplate", w.bodyTemplate)
+        put(
+            "parameters",
+            JSONArray().apply {
+                w.parameters.forEach { p ->
+                    put(
+                        JSONObject().apply {
+                            put("name", p.name)
+                            put("type", p.type)
+                            put("description", p.description)
+                            put("required", p.required)
+                        },
+                    )
+                }
+            },
+        )
+        put("isWriteAction", w.isWriteAction)
+        put("isEnabled", w.isEnabled)
+        put("updatedAt", w.updatedAt)
+    }
+
+    private fun jsonToCustomWebhook(o: JSONObject): CustomWebhookTool {
+        val headers = buildList {
+            val arr = o.optJSONArray("headers")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val h = arr.optJSONObject(i) ?: continue
+                    val name = h.optString("name").trim()
+                    if (name.isNotBlank()) {
+                        add(
+                            WebhookHeaderSpec(
+                                name = name,
+                                value = h.optString("value", ""),
+                                vaultKeyId = h.optNullableString("vaultKeyId"),
+                                useBearerPrefix = h.optBoolean("useBearerPrefix", true),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        val params = buildList {
+            val arr = o.optJSONArray("parameters")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val p = arr.optJSONObject(i) ?: continue
+                    val name = p.optString("name").trim()
+                    if (name.isNotBlank()) {
+                        add(
+                            WebhookParamSpec(
+                                name = name,
+                                type = p.optString("type", "string").ifBlank { "string" },
+                                description = p.optString("description", ""),
+                                required = p.optBoolean("required", true),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        val name = o.optString("name", "Imported Webhook").ifBlank { "Imported Webhook" }
+        val slug = SkillMarkdownCodec.slugify(o.optString("slug").ifBlank { name }, fallback = "webhook")
+        return CustomWebhookTool(
+            id = o.optString("id").ifBlank { UUID.randomUUID().toString() },
+            name = name,
+            slug = slug,
+            description = o.optString("description", ""),
+            httpMethod = o.optString("httpMethod", "POST").ifBlank { "POST" },
+            urlTemplate = o.optString("urlTemplate", ""),
+            headers = headers,
+            bodyTemplate = o.optString("bodyTemplate", ""),
+            parameters = params,
+            isWriteAction = o.optBoolean("isWriteAction", true),
+            isEnabled = o.optBoolean("isEnabled", true),
             updatedAt = o.optLong("updatedAt", System.currentTimeMillis()),
         )
     }

@@ -297,3 +297,60 @@ interface SkillDao {
     @Query("DELETE FROM skills WHERE id = :id")
     suspend fun deleteSkillById(id: String)
 }
+
+@Dao
+interface AgentProfileDao {
+    @Query("SELECT * FROM agent_profiles ORDER BY updatedAt DESC, id ASC")
+    fun observeAllAgents(): Flow<List<AgentProfileEntity>>
+
+    @Query("SELECT * FROM agent_profiles ORDER BY updatedAt DESC, id ASC")
+    suspend fun getAllAgentsOnce(): List<AgentProfileEntity>
+
+    @Query("SELECT * FROM agent_profiles WHERE id = :id LIMIT 1")
+    suspend fun getAgentById(id: String): AgentProfileEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAgent(agent: AgentProfileEntity)
+
+    @Query("DELETE FROM agent_profiles WHERE id = :id")
+    suspend fun deleteAgentById(id: String)
+}
+
+@Dao
+interface AgentMemoryDao {
+    @Query("SELECT * FROM agent_memories ORDER BY updatedAt DESC, id ASC")
+    fun observeAllMemories(): Flow<List<AgentMemoryEntity>>
+
+    @Query("SELECT * FROM agent_memories ORDER BY updatedAt DESC, id ASC")
+    suspend fun getAllMemoriesOnce(): List<AgentMemoryEntity>
+
+    @Query("SELECT * FROM agent_memories WHERE id = :id LIMIT 1")
+    suspend fun getMemoryById(id: String): AgentMemoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMemory(memory: AgentMemoryEntity)
+
+    @Query("DELETE FROM agent_memories WHERE id = :id")
+    suspend fun deleteMemoryById(id: String)
+
+    @Query("DELETE FROM agent_memories WHERE agentId = :agentId")
+    suspend fun deleteMemoriesForAgent(agentId: String)
+}
+
+@Dao
+interface CustomWebhookDao {
+    @Query("SELECT * FROM agent_webhooks ORDER BY updatedAt DESC, slug ASC")
+    fun observeAllWebhooks(): Flow<List<CustomWebhookEntity>>
+
+    @Query("SELECT * FROM agent_webhooks ORDER BY updatedAt DESC, slug ASC")
+    suspend fun getAllWebhooksOnce(): List<CustomWebhookEntity>
+
+    @Query("SELECT * FROM agent_webhooks WHERE id = :id LIMIT 1")
+    suspend fun getWebhookById(id: String): CustomWebhookEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertWebhook(webhook: CustomWebhookEntity)
+
+    @Query("DELETE FROM agent_webhooks WHERE id = :id")
+    suspend fun deleteWebhookById(id: String)
+}

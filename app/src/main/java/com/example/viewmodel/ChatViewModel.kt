@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.core.AgentApprovalPreviewSpec
+import com.example.core.AgentToolEngine
 import com.example.core.BackupImportErrorCode
 import com.example.core.BackupImportException
 import com.example.core.CodeArtifactUtils
@@ -23,6 +25,15 @@ import com.example.core.VoiceUiState
 import com.example.data.local.PreferencesRepository
 import com.example.data.model.ActiveMcpToolExecution
 import com.example.data.model.ActiveMediaGenerationJob
+import com.example.data.model.AgentApprovalPolicy
+import com.example.data.model.AgentMemoryCategory
+import com.example.data.model.AgentMemoryEntry
+import com.example.data.model.AgentMemoryScope
+import com.example.data.model.AgentPlanStepStatus
+import com.example.data.model.AgentProfile
+import com.example.data.model.AgentRunState
+import com.example.data.model.AgentRunStatus
+import com.example.data.model.AgentToolRiskLevel
 import com.example.data.model.AppPreferences
 import com.example.data.model.AppearanceConfig
 import com.example.data.model.AttachmentKind
@@ -32,6 +43,7 @@ import com.example.data.model.Conversation
 import com.example.data.model.CreatorProfile
 import com.example.data.model.CustomLlmProvider
 import com.example.data.model.CustomSticker
+import com.example.data.model.CustomWebhookTool
 import com.example.data.model.ExportFormat
 import com.example.data.model.Folder
 import com.example.data.model.GitHubContentEntry
@@ -55,6 +67,7 @@ import com.example.data.model.OpenRouterActivityBreakdown
 import com.example.data.model.OpenRouterAlertState
 import com.example.data.model.OpenRouterCreditBalance
 import com.example.data.model.OpenRouterUsageSnapshot
+import com.example.data.model.PendingAgentApproval
 import com.example.data.model.PendingMcpToolConfirmation
 import com.example.data.model.PersonaCard
 import com.example.data.model.ReasoningEffort
@@ -73,6 +86,7 @@ import com.example.data.model.WebSearchMode
 import com.example.data.repository.UsageRepository
 import com.example.data.repository.VaultImportSummary
 import com.example.data.repository.VaultRepository
+import com.example.network.CustomWebhookClient
 import com.example.network.GitHubRepository
 import com.example.network.LiveWebFetcher
 import com.example.network.LlmEndpointTarget
@@ -83,6 +97,7 @@ import com.example.network.OpenRouterStreamEvent
 import com.example.network.RestMediaConnectorClient
 import com.example.network.RestMediaExecutionParams
 import com.example.network.ToolCallPayload
+import com.example.network.WebhookCallResult
 import com.example.ui.components.GitHubStudioUiState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -216,6 +231,14 @@ data class ChatWorkspaceUiState(
     val stagedOneShotSkillIds: List<String> = emptyList(),
     val activeSkillsForChat: List<SkillDocument> = emptyList(),
     val activeSkillIdsForChat: Set<String> = emptySet(),
+    val agentProfiles: List<AgentProfile> = emptyList(),
+    val activeAgent: AgentProfile? = null,
+    val agentMemories: List<AgentMemoryEntry> = emptyList(),
+    val customWebhooks: List<CustomWebhookTool> = emptyList(),
+    val agentRunState: AgentRunState = AgentRunState(),
+    val pendingAgentApproval: PendingAgentApproval? = null,
+    val testingWebhookId: String? = null,
+    val lastWebhookTestResult: Pair<String, WebhookCallResult>? = null,
 ) {
     val isMcpToolsActiveForChat: Boolean
         get() = activeConversation?.let { it.mcpToolsEnabled || it.enabledMcpServerIds.isNotEmpty() }
@@ -252,7 +275,14 @@ class ChatViewModel(
     private val voiceEngineManager: VoiceEngineManager,
     private val usageRepository: UsageRepository,
     private val gitHubRepository: GitHubRepository,
+    private val customWebhookClient: CustomWebhookClient,
 ) : ViewModel() {
+
+    private sealed interface AgentApprovalDecision {
+        data object ApproveOnce : AgentApprovalDecision
+        data object ApproveForRun : AgentApprovalDecision
+        data class Deny(val reason: String) : AgentApprovalDecision
+    }
 
     private data class DraftConversationConfig(
         val modelId: String? = null,
@@ -273,6 +303,7 @@ class ChatViewModel(
         val fallbackModelIds: List<String> = emptyList(),
         val enabledSkillIds: List<String> = emptyList(),
         val disabledGlobalSkillIds: List<String> = emptyList(),
+        val activeAgentId: String? = null,
     )
 
     private val activeConversationId = MutableStateFlow<String?>(null)
@@ -308,12 +339,20 @@ class ChatViewModel(
     private val isCompressingContext = MutableStateFlow(false)
     private val compareState = MutableStateFlow(ModelCompareUiState())
     private val lastMatchedLorebookCount = MutableStateFlow(0)
+    private val agentRunState = MutableStateFlow(AgentRunState())
+    private val pendingAgentApproval = MutableStateFlow<PendingAgentApproval?>(null)
+    private val isAgentPaused = MutableStateFlow(false)
+    private val testingWebhookId = MutableStateFlow<String?>(null)
+    private val lastWebhookTestResult = MutableStateFlow<Pair<String, WebhookCallResult>?>(null)
 
     private val sessionApprovedTools = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val runApprovedAgentKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private var activeStreamJob: Job? = null
     private var activeMcpCallJob: Job? = null
     private var activeStudioMediaJob: Job? = null
     private var pendingMcpDecision: CompletableDeferred<McpTrustScope?>? = null
+    private var pendingAgentDecision: CompletableDeferred<AgentApprovalDecision>? = null
+    private var agentResumeDeferred: CompletableDeferred<String>? = null
     private var compareJobA: Job? = null
     private var compareJobB: Job? = null
     private var searchJob: Job? = null
@@ -336,7 +375,7 @@ class ChatViewModel(
         drawerSearchQuery,
         searchMatchingIds,
     ) { allConvs, folderFilter, query, matches ->
-        val nonEmpty = allConvs.filter { it.messageCount > 0 || it.isPinned || it.personaId != null }
+        val nonEmpty = allConvs.filter { it.messageCount > 0 || it.isPinned || it.personaId != null || it.activeAgentId != null }
         val byFolder = if (folderFilter == null) nonEmpty else nonEmpty.filter { it.folderId == folderFilter }
         val bySearch = if (query.isBlank()) byFolder else byFolder.filter { it.id in matches }
         bySearch.sortedByDescending { it.isPinned }
@@ -412,20 +451,33 @@ class ChatViewModel(
         Tuple5(keys, draft.mcpToolsEnabled, pendingConfirm, activeExec, savingIds)
     }
 
+    private val agentVaultFlow = combine(
+        vaultRepository.observeAgentProfiles(),
+        vaultRepository.observeAgentMemories(),
+        vaultRepository.observeCustomWebhooks(),
+        agentRunState,
+        combine(pendingAgentApproval, testingWebhookId, lastWebhookTestResult) { approval, testingId, testRes ->
+            Triple(approval, testingId, testRes)
+        },
+    ) { agents, memories, webhooks, runState, approvalTriple ->
+        Tuple5(agents, memories, webhooks, runState, approvalTriple)
+    }
+
     private val skillsBundleFlow = combine(
         vaultRepository.observeSkills(),
         stagedOneShotSkillIds,
         draftConfig,
-    ) { allSkills, stagedSkillIds, draft ->
-        Triple(allSkills, stagedSkillIds, draft)
+        agentVaultFlow,
+    ) { allSkills, stagedSkillIds, draft, agentBundle ->
+        Tuple4(allSkills, stagedSkillIds, draft, agentBundle)
     }
 
     private val powerSuiteFlow = combine(
         vaultRepository.observeCustomLlmProviders(),
         vaultRepository.observeRestMediaConnectors(),
         vaultRepository.observeMediaCreations(),
-        combine(mcpHealthByServerId, testingMcpServerId, skillsBundleFlow) { health, testing, skillsTriple ->
-            Triple(health, testing, skillsTriple)
+        combine(mcpHealthByServerId, testingMcpServerId, skillsBundleFlow) { health, testing, skillsQuad ->
+            Triple(health, testing, skillsQuad)
         },
         combine(activeMediaGenJob, isVisualEditSaving, backupImportState) { job, savingEdit, backupImport ->
             Triple(job, savingEdit, backupImport)
@@ -459,9 +511,20 @@ class ChatViewModel(
         val customProviders = suite.a
         val restConnectors = suite.b
         val mediaCreations = suite.c
-        val (mcpHealthMap, testingServerId, skillsTriple) = suite.d
-        val (allSkills, stagedSkillIds, currentDraft) = skillsTriple
+        val (mcpHealthMap, testingServerId, skillsQuad) = suite.d
+        val allSkills = skillsQuad.a
+        val stagedSkillIds = skillsQuad.b
+        val currentDraft = skillsQuad.c
+        val agentBundle = skillsQuad.d
+        val allAgents = agentBundle.a
+        val allAgentMemories = agentBundle.b
+        val allWebhooks = agentBundle.c
+        val currentRunState = agentBundle.d
+        val (currentAgentApproval, currentTestingWebhookId, currentWebhookTestRes) = agentBundle.e
         val (activeMediaJob, visualEditSaving, importDialogState) = suite.e
+
+        val activeAgentId = activeConv?.activeAgentId ?: currentDraft.activeAgentId
+        val activeAgent = activeAgentId?.let { aid -> allAgents.firstOrNull { it.id == aid } }
 
         val allModels = base.e + customProviders.filter { it.isEnabled }.flatMap { it.models }
         val modelId = activeConv?.modelId ?: prefs.defaultModelId
@@ -482,7 +545,8 @@ class ChatViewModel(
         val projectInstructions = activeConv?.folderId?.let { fid ->
             mediaFolder.a.firstOrNull { it.id == fid }?.projectInstructions.orEmpty()
         }.orEmpty()
-        val effectiveEnabledSkillIds = activeConv?.enabledSkillIds ?: currentDraft.enabledSkillIds
+        val effectiveEnabledSkillIds = ((activeConv?.enabledSkillIds ?: currentDraft.enabledSkillIds) +
+            activeAgent?.linkedSkillIds.orEmpty()).distinct()
         val effectiveDisabledGlobalSkillIds = activeConv?.disabledGlobalSkillIds ?: currentDraft.disabledGlobalSkillIds
         val activeSkillsForChat = resolveEffectiveSkills(
             allSkills = allSkills,
@@ -569,6 +633,14 @@ class ChatViewModel(
             stagedOneShotSkillIds = validStagedOneShotIds,
             activeSkillsForChat = activeSkillsForChat,
             activeSkillIdsForChat = activeSkillIdsForChat,
+            agentProfiles = allAgents,
+            activeAgent = activeAgent,
+            agentMemories = allAgentMemories,
+            customWebhooks = allWebhooks,
+            agentRunState = currentRunState,
+            pendingAgentApproval = currentAgentApproval,
+            testingWebhookId = currentTestingWebhookId,
+            lastWebhookTestResult = currentWebhookTestRes,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -981,6 +1053,18 @@ class ChatViewModel(
         pendingMcpDecision?.complete(null)
         pendingMcpDecision = null
         pendingMcpConfirmation.value = null
+        pendingAgentDecision?.complete(AgentApprovalDecision.Deny("Run stopped by user"))
+        pendingAgentDecision = null
+        pendingAgentApproval.value = null
+        isAgentPaused.value = false
+        agentResumeDeferred?.complete("")
+        agentResumeDeferred = null
+        if (agentRunState.value.isActiveRun) {
+            agentRunState.value = agentRunState.value.copy(
+                status = AgentRunStatus.STOPPED,
+                activeActionLabel = "Stopped by user",
+            )
+        }
         activeMcpCallJob?.cancel()
         activeMcpCallJob = null
         activeMcpExecution.value = null
@@ -1143,7 +1227,17 @@ class ChatViewModel(
             val supportsImageOutput = modelInfo?.supportsImageOutput ?: false
             val clockSnapshot = liveClockProvider.refreshNow()
 
+            val activeAgent = conversation.activeAgentId?.let { vaultRepository.getAgentProfileById(it) }
+            val effectiveMaxDepth = activeAgent?.maxAutonomousSteps?.coerceIn(3, 25) ?: maxToolDepth
+            val githubPat = preferencesRepository.getDecryptedGitHubPat()
+            val hasGitHubPat = githubPat.isNotBlank()
+
+            runApprovedAgentKeys.clear()
+            isAgentPaused.value = false
+            agentResumeDeferred = null
+
             val initialStatus = when {
+                activeAgent != null -> "${activeAgent.name} planning…"
                 !endpoint.isOpenRouter -> "Connecting to ${endpoint.providerName}…"
                 !conversation.webSearchEnabled -> "Connecting to OpenRouter…"
                 conversation.webSearchMode == WebSearchMode.ALWAYS_ON_PLUGIN || !supportsTools ->
@@ -1162,15 +1256,45 @@ class ChatViewModel(
             }.orEmpty()
 
             val allSkills = vaultRepository.getSkillsOnce()
+            val mergedEnabledSkillIds = (conversation.enabledSkillIds + activeAgent?.linkedSkillIds.orEmpty()).distinct()
             val effectiveSkills = resolveEffectiveSkills(
                 allSkills = allSkills,
-                enabledSkillIds = conversation.enabledSkillIds,
+                enabledSkillIds = mergedEnabledSkillIds,
                 disabledGlobalSkillIds = conversation.disabledGlobalSkillIds,
                 oneShotSkillIds = oneShotSkillIds,
             )
             val skillsSystemBlock = SkillMarkdownCodec.buildActiveSkillsSystemBlock(effectiveSkills)
 
-            val activePersona = conversation.personaId?.let { vaultRepository.getPersonaById(it) }
+            val preloadedMemories = if (activeAgent != null && activeAgent.enableMemoryTools) {
+                vaultRepository.recallMemoriesForAgent(
+                    agentId = activeAgent.id,
+                    scope = activeAgent.memoryScope,
+                    query = "",
+                    limit = 12,
+                )
+            } else {
+                emptyList()
+            }
+            val enabledWebhooks = if (activeAgent != null && activeAgent.enabledWebhookIds.isNotEmpty()) {
+                vaultRepository.getCustomWebhooksOnce().filter {
+                    it.isEnabled && it.id in activeAgent.enabledWebhookIds
+                }
+            } else {
+                emptyList()
+            }
+            val agentRuntimeSystemBlock = if (activeAgent != null) {
+                AgentToolEngine.buildAgentRuntimeSystemBlock(
+                    agent = activeAgent,
+                    preloadedMemories = preloadedMemories,
+                    hasGitHubPat = hasGitHubPat,
+                    enabledWebhooks = enabledWebhooks,
+                )
+            } else {
+                ""
+            }
+
+            val effectivePersonaId = conversation.personaId ?: activeAgent?.linkedPersonaId
+            val activePersona = effectivePersonaId?.let { vaultRepository.getPersonaById(it) }
             val extraLoreEntries = if (conversation.enabledLorebookIds.isNotEmpty()) {
                 vaultRepository.getGlobalLorebooksOnce()
                     .filter { it.id in conversation.enabledLorebookIds }
@@ -1180,11 +1304,16 @@ class ChatViewModel(
             }
             val vaultKeys = vaultRepository.getVaultApiKeysOnce()
             val allServers = vaultRepository.getMcpServersOnce()
-            val toolsActive = conversation.mcpToolsEnabled || conversation.enabledMcpServerIds.isNotEmpty()
+            val agentMcpIds = activeAgent?.enabledMcpServerIds.orEmpty().toSet()
+            val toolsActive = conversation.mcpToolsEnabled ||
+                conversation.enabledMcpServerIds.isNotEmpty() ||
+                agentMcpIds.isNotEmpty()
             val candidateServers = when {
                 conversation.mcpToolsEnabled -> allServers.filter { it.isEnabled }
-                conversation.enabledMcpServerIds.isNotEmpty() ->
-                    allServers.filter { it.isEnabled && it.id in conversation.enabledMcpServerIds }
+                conversation.enabledMcpServerIds.isNotEmpty() || agentMcpIds.isNotEmpty() -> {
+                    val allowedIds = conversation.enabledMcpServerIds.toSet() + agentMcpIds
+                    allServers.filter { it.isEnabled && it.id in allowedIds }
+                }
                 else -> emptyList()
             }
             // Auto-discover tools once if a globally enabled server has never been synced yet
@@ -1208,6 +1337,7 @@ class ChatViewModel(
 
             val mcpToolLookup = LinkedHashMap<String, Pair<McpServerConfig, McpToolDef>>()
             val restMediaLookup = LinkedHashMap<String, RestMediaConnector>()
+            val webhookLookup = LinkedHashMap<String, CustomWebhookTool>()
             val mcpWireTools = buildList {
                 for (server in resolvedServers) {
                     for (tool in server.enabledTools()) {
@@ -1226,6 +1356,39 @@ class ChatViewModel(
                         add(wireName to buildRestConnectorToolDef(connector))
                     }
                 }
+                // Native Autonomous Agent tools + Custom REST Webhooks
+                if (activeAgent != null) {
+                    for (webhook in enabledWebhooks) {
+                        webhookLookup[webhook.wireToolName()] = webhook
+                    }
+                    addAll(
+                        AgentToolEngine.buildWireToolsForAgent(
+                            agent = activeAgent,
+                            enabledWebhooks = enabledWebhooks,
+                            hasGitHubPat = hasGitHubPat,
+                        ),
+                    )
+                }
+            }
+
+            if (activeAgent != null) {
+                val seedHistory = vaultRepository.getMessagesOnce(conversation.id)
+                val initialGoal = seedHistory.lastOrNull { it.role == "user" }?.content.orEmpty()
+                    .replace('\n', ' ')
+                    .trim()
+                    .take(120)
+                agentRunState.value = AgentRunState(
+                    runId = UUID.randomUUID().toString(),
+                    agentId = activeAgent.id,
+                    agentName = activeAgent.name,
+                    goalSummary = initialGoal,
+                    status = AgentRunStatus.PLANNING,
+                    currentStep = 1,
+                    maxSteps = effectiveMaxDepth,
+                    planSteps = emptyList(),
+                    activeActionLabel = "Analyzing goal & building plan…",
+                    startedAtMs = System.currentTimeMillis(),
+                )
             }
 
             val accumulatedTurnMedia = mutableListOf<InlineMediaAsset>()
@@ -1254,9 +1417,61 @@ class ChatViewModel(
                 return cachedList
             }
 
+            suspend fun awaitAgentPauseIfNeeded() {
+                if (activeAgent == null || !isAgentPaused.value) return
+                agentRunState.value = agentRunState.value.copy(
+                    status = AgentRunStatus.PAUSED,
+                    activeActionLabel = "Paused — tap Resume or add guidance",
+                )
+                streamingState.value = streamingState.value.copy(
+                    statusNote = "Agent paused…",
+                    activeToolName = "",
+                )
+                val gate = CompletableDeferred<String>()
+                agentResumeDeferred = gate
+                val steering = try {
+                    gate.await()
+                } finally {
+                    if (agentResumeDeferred === gate) agentResumeDeferred = null
+                }
+                if (steering.isNotBlank()) {
+                    vaultRepository.saveMessage(
+                        ChatMessage(
+                            id = UUID.randomUUID().toString(),
+                            conversationId = conversation.id,
+                            role = "user",
+                            content = "[Agent Steering Note]\n$steering",
+                            createdAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+                agentRunState.value = agentRunState.value.copy(
+                    status = AgentRunStatus.RUNNING,
+                    activeActionLabel = "Resuming run…",
+                    queuedSteeringNote = "",
+                )
+            }
+
+            var runCompletedNormally = false
+
             try {
                 var depth = 0
-                while (depth <= maxToolDepth) {
+                while (depth <= effectiveMaxDepth) {
+                    awaitAgentPauseIfNeeded()
+
+                    if (activeAgent != null) {
+                        val stepNum = (depth + 1).coerceAtMost(effectiveMaxDepth)
+                        agentRunState.value = agentRunState.value.copy(
+                            currentStep = stepNum,
+                            status = if (depth == 0 && agentRunState.value.planSteps.isEmpty()) {
+                                AgentRunStatus.PLANNING
+                            } else {
+                                AgentRunStatus.RUNNING
+                            },
+                            activeActionLabel = "Step $stepNum/$effectiveMaxDepth • Thinking…",
+                        )
+                    }
+
                     val rawHistory = vaultRepository.getMessagesOnce(conversation.id)
                     val history = if (replaceSwipeTargetMessage != null) {
                         rawHistory.filterNot { it.id == replaceSwipeTargetMessage.id }
@@ -1291,6 +1506,7 @@ class ChatViewModel(
                         clockSnapshot = clockSnapshot,
                         use24HourClock = prefs.use24HourClock,
                         projectInstructions = folderInstructions,
+                        agentRuntimeSystemBlock = agentRuntimeSystemBlock,
                         skillsSystemBlock = skillsSystemBlock,
                         personaSystemBlock = resolvedPersona?.systemBlock.orEmpty(),
                         postHistoryInstructions = resolvedPersona?.postHistoryInstructions.orEmpty(),
@@ -1355,7 +1571,7 @@ class ChatViewModel(
 
                     val completed = finalResult
                     val callsPair = pendingToolCalls
-                    if (callsPair != null && depth < maxToolDepth) {
+                    if (callsPair != null && depth < effectiveMaxDepth) {
                         val (calls, rawJson) = callsPair
                         val assistantToolMsg = ChatMessage(
                             id = UUID.randomUUID().toString(),
@@ -1372,25 +1588,43 @@ class ChatViewModel(
                         )
                         vaultRepository.saveMessage(assistantToolMsg)
 
-                        // Execute local web fetch, Streamable HTTP MCP tools, or Async REST Media Connectors
+                        // Execute built-in Agent tools, Custom Webhooks, local web fetch, MCP, or Async REST Media Connectors
                         for (call in calls) {
+                            awaitAgentPauseIfNeeded()
+
                             val mcpEntry = mcpToolLookup[call.name]
                             val restConnector = restMediaLookup[call.name]
+                            val webhookEntry = webhookLookup[call.name]
                             val (serverName, serverId, displayToolName, sourceKind) = when {
                                 mcpEntry != null -> Tuple4(mcpEntry.first.name, mcpEntry.first.id, mcpEntry.second.name, "mcp")
                                 restConnector != null -> Tuple4(restConnector.name, restConnector.id, "generate_${restConnector.mediaKind.name.lowercase()}", "rest_media")
+                                webhookEntry != null -> Tuple4(webhookEntry.name, webhookEntry.id, "${webhookEntry.normalizedMethod()} webhook", "webhook")
+                                AgentToolEngine.isBuiltInAgentTool(call.name) -> Tuple4("Agent", activeAgent?.id.orEmpty(), call.name, "agent")
                                 else -> Tuple4("Local", "", call.name, "local")
                             }
-                            val toolLabel = if (serverId.isNotBlank()) "$serverName • $displayToolName" else displayToolName
+                            val toolLabel = if (serverId.isNotBlank() || sourceKind == "agent") {
+                                "$serverName • $displayToolName"
+                            } else {
+                                displayToolName
+                            }
                             streamingState.value = streamingState.value.copy(
-                                statusNote = "Preparing $toolLabel…",
+                                statusNote = "Running $toolLabel…",
                                 activeToolName = toolLabel,
                             )
+                            if (activeAgent != null) {
+                                agentRunState.value = agentRunState.value.copy(
+                                    status = AgentRunStatus.RUNNING,
+                                    activeActionLabel = "Step ${depth + 1}/$effectiveMaxDepth • $toolLabel",
+                                )
+                            }
                             val outcome = executeUnifiedToolCall(
                                 call = call,
                                 mcpToolLookup = mcpToolLookup,
                                 restMediaLookup = restMediaLookup,
+                                webhookLookup = webhookLookup,
                                 vaultKeys = vaultKeys,
+                                activeAgent = activeAgent,
+                                githubPat = githubPat,
                             )
                             val cachedToolMedia = collectAndArchiveMedia(
                                 assets = outcome.mediaAssets,
@@ -1420,7 +1654,11 @@ class ChatViewModel(
 
                         streamingState.value = StreamingUiState(
                             isStreaming = true,
-                            statusNote = "Synthesizing tool results…",
+                            statusNote = if (activeAgent != null) {
+                                "${activeAgent.name} synthesizing step ${depth + 1}…"
+                            } else {
+                                "Synthesizing tool results…"
+                            },
                             activeToolName = "",
                             modelId = conversation.modelId,
                         )
@@ -1442,7 +1680,13 @@ class ChatViewModel(
                             )
                         }
 
-                        val finalContent = completed.fullContent.ifBlank {
+                        val hitStepCapNotice = if (callsPair != null && depth >= effectiveMaxDepth && activeAgent != null) {
+                            "\n\n*(Reached autonomous step cap of $effectiveMaxDepth steps — send a follow-up or raise step cap in Agent Studio to continue.)*"
+                        } else {
+                            ""
+                        }
+
+                        val finalContent = (completed.fullContent + hitStepCapNotice).ifBlank {
                             when {
                                 accumulatedTurnMedia.isNotEmpty() -> "Generated ${accumulatedTurnMedia.size} media creation(s) and cached locally in Media Studio."
                                 completed.fullReasoning.isNotBlank() || completed.reasoningDetailsJson.isNotBlank() ->
@@ -1520,6 +1764,7 @@ class ChatViewModel(
                         }
                         vaultRepository.saveMessage(savedAssistant)
                         openRouterAlert.value = null
+                        runCompletedNormally = true
                         if (endpoint.isOpenRouter) {
                             viewModelScope.launch { refreshCreditBalance(silent = true) }
                         }
@@ -1531,9 +1776,22 @@ class ChatViewModel(
                     break
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
+                if (activeAgent != null && agentRunState.value.isActiveRun) {
+                    agentRunState.value = agentRunState.value.copy(
+                        status = AgentRunStatus.STOPPED,
+                        activeActionLabel = "Run stopped",
+                    )
+                }
                 throw e
             } catch (e: OpenRouterApiException) {
                 autoSpeakNextResponse = false
+                if (activeAgent != null) {
+                    agentRunState.value = agentRunState.value.copy(
+                        status = AgentRunStatus.FAILED,
+                        lastError = e.alert?.headline ?: e.message.orEmpty(),
+                        activeActionLabel = "Failed",
+                    )
+                }
                 if (e.alert != null) {
                     openRouterAlert.value = e.alert
                     showSnackbar(e.alert.headline)
@@ -1542,11 +1800,38 @@ class ChatViewModel(
                 }
             } catch (e: Exception) {
                 autoSpeakNextResponse = false
+                if (activeAgent != null) {
+                    agentRunState.value = agentRunState.value.copy(
+                        status = AgentRunStatus.FAILED,
+                        lastError = e.message ?: "Request failed",
+                        activeActionLabel = "Failed",
+                    )
+                }
                 showSnackbar(e.message ?: "Request failed")
             } finally {
+                if (activeAgent != null && runCompletedNormally) {
+                    val finalizedSteps = agentRunState.value.planSteps.map { step ->
+                        if (step.status == AgentPlanStepStatus.IN_PROGRESS) {
+                            step.copy(status = AgentPlanStepStatus.DONE)
+                        } else {
+                            step
+                        }
+                    }
+                    agentRunState.value = agentRunState.value.copy(
+                        status = AgentRunStatus.COMPLETED,
+                        planSteps = finalizedSteps,
+                        activeActionLabel = "Completed in ${agentRunState.value.currentStep} step(s)",
+                    )
+                }
                 pendingMcpDecision?.complete(null)
                 pendingMcpDecision = null
                 pendingMcpConfirmation.value = null
+                pendingAgentDecision?.complete(AgentApprovalDecision.Deny("Run finished"))
+                pendingAgentDecision = null
+                pendingAgentApproval.value = null
+                isAgentPaused.value = false
+                agentResumeDeferred?.complete("")
+                agentResumeDeferred = null
                 activeMcpCallJob = null
                 activeMcpExecution.value = null
                 streamingState.value = StreamingUiState()
@@ -1587,21 +1872,120 @@ class ChatViewModel(
         }.getOrDefault("")
     }
 
+    private suspend fun requestAgentApprovalIfNeeded(
+        toolName: String,
+        riskLevel: AgentToolRiskLevel,
+        policy: AgentApprovalPolicy,
+        specBuilder: () -> AgentApprovalPreviewSpec,
+    ): String? {
+        val spec = specBuilder()
+        val needsApproval = AgentToolEngine.requiresUserApproval(
+            toolName = toolName,
+            riskLevel = riskLevel,
+            policy = policy,
+            sessionApprovedKeys = runApprovedAgentKeys,
+            sessionApprovalKey = spec.sessionApprovalKey,
+        )
+        if (!needsApproval) return null
+
+        val previousStatus = agentRunState.value.status
+        agentRunState.value = agentRunState.value.copy(
+            status = AgentRunStatus.AWAITING_APPROVAL,
+            activeActionLabel = "Awaiting approval: ${spec.displayTitle}",
+        )
+        streamingState.value = streamingState.value.copy(
+            statusNote = "Awaiting approval: ${spec.displayTitle}…",
+            activeToolName = spec.sourceLabel,
+        )
+
+        val deferred = CompletableDeferred<AgentApprovalDecision>()
+        pendingAgentDecision = deferred
+        pendingAgentApproval.value = PendingAgentApproval(
+            toolName = toolName,
+            displayTitle = spec.displayTitle,
+            sourceLabel = spec.sourceLabel,
+            riskLevel = spec.riskLevel,
+            summary = spec.summary,
+            targetDetail = spec.targetDetail,
+            payloadPreview = spec.payloadPreview,
+            sessionApprovalKey = spec.sessionApprovalKey,
+            onApproveOnce = {
+                pendingAgentDecision?.complete(AgentApprovalDecision.ApproveOnce)
+            },
+            onApproveForRun = {
+                pendingAgentDecision?.complete(AgentApprovalDecision.ApproveForRun)
+            },
+            onDeny = { reason ->
+                pendingAgentDecision?.complete(AgentApprovalDecision.Deny(reason.trim()))
+            },
+        )
+
+        val decision = try {
+            deferred.await()
+        } finally {
+            if (pendingAgentDecision === deferred) pendingAgentDecision = null
+            pendingAgentApproval.value = null
+            if (agentRunState.value.status == AgentRunStatus.AWAITING_APPROVAL) {
+                agentRunState.value = agentRunState.value.copy(
+                    status = if (previousStatus == AgentRunStatus.PLANNING) AgentRunStatus.RUNNING else previousStatus,
+                )
+            }
+        }
+
+        return when (decision) {
+            AgentApprovalDecision.ApproveOnce -> null
+            AgentApprovalDecision.ApproveForRun -> {
+                runApprovedAgentKeys.add(spec.sessionApprovalKey)
+                null
+            }
+            is AgentApprovalDecision.Deny -> {
+                val why = decision.reason.ifBlank { "No reason given." }
+                "User denied action '${spec.displayTitle}': $why. Adjust your plan or ask the user how to proceed."
+            }
+        }
+    }
+
     private suspend fun executeUnifiedToolCall(
         call: ToolCallPayload,
         mcpToolLookup: Map<String, Pair<McpServerConfig, McpToolDef>>,
         restMediaLookup: Map<String, RestMediaConnector>,
+        webhookLookup: Map<String, CustomWebhookTool>,
         vaultKeys: List<VaultApiKey>,
+        activeAgent: AgentProfile?,
+        githubPat: String,
     ): ToolCallOutcome {
+        val policy = activeAgent?.approvalPolicy ?: AgentApprovalPolicy.AUTO_READ_CONFIRM_WRITE
+        val skipRemoteConfirm = policy == AgentApprovalPolicy.AUTO_WITH_CAP
+
         val mcpTarget = mcpToolLookup[call.name]
         if (mcpTarget != null) {
+            if (policy == AgentApprovalPolicy.CONFIRM_ALL) {
+                val denied = requestAgentApprovalIfNeeded(
+                    toolName = call.name,
+                    riskLevel = AgentToolRiskLevel.SPEND,
+                    policy = policy,
+                ) {
+                    AgentApprovalPreviewSpec(
+                        displayTitle = "Run MCP Tool: ${mcpTarget.second.name}",
+                        sourceLabel = "MCP • ${mcpTarget.first.name}",
+                        riskLevel = AgentToolRiskLevel.SPEND,
+                        summary = mcpTarget.second.description.ifBlank { "Execute remote MCP tool." },
+                        targetDetail = "${mcpTarget.first.name} :: ${mcpTarget.second.name}",
+                        payloadPreview = call.argumentsJson.take(900),
+                        sessionApprovalKey = "mcp:${mcpTarget.first.id}:${mcpTarget.second.name}",
+                    )
+                }
+                if (denied != null) {
+                    return ToolCallOutcome(denied, emptyList(), isError = true, durationMs = 1L)
+                }
+            }
             return executeMcpServerTool(
                 callId = call.id,
                 server = mcpTarget.first,
                 tool = mcpTarget.second,
                 argumentsJson = call.argumentsJson,
                 vaultKeys = vaultKeys,
-                skipConfirmation = false,
+                skipConfirmation = skipRemoteConfirm || policy == AgentApprovalPolicy.CONFIRM_ALL,
             )
         }
         val restConnector = restMediaLookup[call.name]
@@ -1611,12 +1995,50 @@ class ChatViewModel(
                 connector = restConnector,
                 argumentsJson = call.argumentsJson,
                 vaultKeys = vaultKeys,
-                skipConfirmation = false,
+                skipConfirmation = skipRemoteConfirm,
+            )
+        }
+        val webhook = webhookLookup[call.name]
+        if (webhook != null) {
+            return executeCustomWebhookTool(
+                webhook = webhook,
+                argumentsJson = call.argumentsJson,
+                vaultKeys = vaultKeys,
+                policy = policy,
+            )
+        }
+        if (AgentToolEngine.isBuiltInAgentTool(call.name)) {
+            return executeBuiltInAgentTool(
+                call = call,
+                activeAgent = activeAgent,
+                githubPat = githubPat,
+                policy = policy,
             )
         }
         val started = System.currentTimeMillis()
         return when (call.name) {
             "fetch_webpage" -> {
+                if (policy == AgentApprovalPolicy.CONFIRM_ALL) {
+                    val urlPreview = runCatching { JSONObject(call.argumentsJson).optString("url") }.getOrDefault("")
+                    val denied = requestAgentApprovalIfNeeded(
+                        toolName = call.name,
+                        riskLevel = AgentToolRiskLevel.READ,
+                        policy = policy,
+                    ) {
+                        AgentApprovalPreviewSpec(
+                            displayTitle = "Fetch Live Webpage",
+                            sourceLabel = "Live Web Fetch",
+                            riskLevel = AgentToolRiskLevel.READ,
+                            summary = "Fetch readable text from a public webpage.",
+                            targetDetail = urlPreview,
+                            payloadPreview = "",
+                            sessionApprovalKey = "fetch_webpage",
+                        )
+                    }
+                    if (denied != null) {
+                        return ToolCallOutcome(denied, emptyList(), isError = true, durationMs = 1L)
+                    }
+                }
                 val url = runCatching { JSONObject(call.argumentsJson).optString("url") }.getOrDefault("")
                 if (url.isBlank()) {
                     ToolCallOutcome("Error: Missing url parameter.", emptyList(), isError = true, durationMs = 1L)
@@ -1647,6 +2069,365 @@ class ChatViewModel(
                 isError = true,
                 durationMs = 1L,
             )
+        }
+    }
+
+    private suspend fun executeCustomWebhookTool(
+        webhook: CustomWebhookTool,
+        argumentsJson: String,
+        vaultKeys: List<VaultApiKey>,
+        policy: AgentApprovalPolicy,
+    ): ToolCallOutcome {
+        val risk = webhook.effectiveRiskLevel()
+        val denied = requestAgentApprovalIfNeeded(
+            toolName = webhook.wireToolName(),
+            riskLevel = risk,
+            policy = policy,
+        ) {
+            AgentToolEngine.buildWebhookApprovalSpec(
+                webhook = webhook,
+                argumentsJson = argumentsJson,
+                vaultKeys = vaultKeys,
+                webhookClient = customWebhookClient,
+            )
+        }
+        if (denied != null) {
+            return ToolCallOutcome(denied, emptyList(), isError = true, durationMs = 1L)
+        }
+
+        val args = AgentToolEngine.parseArgsToStringMap(argumentsJson)
+        val res = customWebhookClient.execute(webhook = webhook, args = args, vaultKeys = vaultKeys)
+        val output = if (res.isSuccess) {
+            buildString {
+                append("HTTP ").append(res.statusCode).append(" OK (").append(res.durationMs).append("ms)\n")
+                append("URL: ").append(res.renderedUrl).append("\n\n")
+                append(res.bodyPreview.ifBlank { "(Empty response body)" })
+            }
+        } else {
+            buildString {
+                append("Webhook failed: ").append(res.errorMessage.ifBlank { "HTTP ${res.statusCode}" }).append('\n')
+                append("URL: ").append(res.renderedUrl)
+                if (res.bodyPreview.isNotBlank()) {
+                    append("\n\nResponse:\n").append(res.bodyPreview.take(4000))
+                }
+            }
+        }
+        return ToolCallOutcome(
+            output = output,
+            mediaAssets = emptyList(),
+            isError = !res.isSuccess,
+            durationMs = res.durationMs,
+        )
+    }
+
+    private suspend fun executeBuiltInAgentTool(
+        call: ToolCallPayload,
+        activeAgent: AgentProfile?,
+        githubPat: String,
+        policy: AgentApprovalPolicy,
+    ): ToolCallOutcome {
+        val started = System.currentTimeMillis()
+        val argsObj = runCatching { JSONObject(call.argumentsJson) }.getOrElse { JSONObject() }
+
+        return when (call.name) {
+            AgentToolEngine.TOOL_SET_PLAN -> {
+                val (goal, steps) = AgentToolEngine.parseSetPlanArgs(call.argumentsJson)
+                agentRunState.value = agentRunState.value.copy(
+                    goalSummary = goal.ifBlank { agentRunState.value.goalSummary },
+                    planSteps = steps,
+                    status = AgentRunStatus.RUNNING,
+                    activeActionLabel = steps.firstOrNull()?.title?.let { "Step 1: $it" } ?: "Executing plan…",
+                )
+                val summary = if (steps.isEmpty()) {
+                    "No valid steps provided."
+                } else {
+                    "Published ${steps.size}-step plan:\n" + steps.mapIndexed { i, s -> "${i + 1}. ${s.title}" }.joinToString("\n")
+                }
+                ToolCallOutcome(summary, emptyList(), isError = steps.isEmpty(), durationMs = 1L)
+            }
+
+            AgentToolEngine.TOOL_UPDATE_STEP -> {
+                val (updated, msg) = AgentToolEngine.applyUpdateStepArgs(
+                    existingSteps = agentRunState.value.planSteps,
+                    argumentsJson = call.argumentsJson,
+                )
+                val activeStep = updated.firstOrNull { it.status == AgentPlanStepStatus.IN_PROGRESS }
+                agentRunState.value = agentRunState.value.copy(
+                    planSteps = updated,
+                    activeActionLabel = activeStep?.title ?: agentRunState.value.activeActionLabel,
+                )
+                ToolCallOutcome(msg, emptyList(), isError = false, durationMs = 1L)
+            }
+
+            AgentToolEngine.TOOL_MEMORY_RECALL -> {
+                val query = argsObj.optString("query", "").trim()
+                val limit = argsObj.optInt("limit", 10).coerceIn(1, 30)
+                if (policy == AgentApprovalPolicy.CONFIRM_ALL) {
+                    val denied = requestAgentApprovalIfNeeded(call.name, AgentToolRiskLevel.READ, policy) {
+                        AgentApprovalPreviewSpec(
+                            displayTitle = "Recall Agent Memory",
+                            sourceLabel = "Agent Memory Vault",
+                            riskLevel = AgentToolRiskLevel.READ,
+                            summary = "Search encrypted long-term memories.",
+                            targetDetail = "Query: ${query.ifBlank { "(recent)" }}",
+                            payloadPreview = "",
+                            sessionApprovalKey = "memory_recall",
+                        )
+                    }
+                    if (denied != null) return ToolCallOutcome(denied, emptyList(), isError = true, durationMs = 1L)
+                }
+                val memories = vaultRepository.recallMemoriesForAgent(
+                    agentId = activeAgent?.id,
+                    scope = activeAgent?.memoryScope ?: AgentMemoryScope.GLOBAL_AND_AGENT,
+                    query = query,
+                    limit = limit,
+                )
+                val text = if (memories.isEmpty()) {
+                    "No matching memories found in the encrypted Memory Vault."
+                } else {
+                    buildString {
+                        append("Found ${memories.size} memory entry(ies):\n")
+                        memories.forEach { m ->
+                            val scope = if (m.agentId == null) "global" else "agent"
+                            append("- [${m.category.label} | $scope] ${m.key}: ${m.content}\n")
+                        }
+                    }.trim()
+                }
+                ToolCallOutcome(text, emptyList(), isError = false, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+            }
+
+            AgentToolEngine.TOOL_MEMORY_SAVE -> {
+                val key = argsObj.optString("key", "").trim()
+                val content = argsObj.optString("content", "").trim()
+                if (key.isBlank() || content.isBlank()) {
+                    return ToolCallOutcome("Error: Both 'key' and 'content' are required for memory_save.", emptyList(), isError = true, durationMs = 1L)
+                }
+                val category = AgentToolEngine.parseMemoryCategory(argsObj.optString("category", "fact"))
+                val rawScope = argsObj.optString("scope", "").trim().lowercase()
+                val targetAgentId = when {
+                    rawScope == "global" -> null
+                    rawScope == "agent" -> activeAgent?.id
+                    activeAgent?.memoryScope == AgentMemoryScope.AGENT_ONLY -> activeAgent.id
+                    else -> null
+                }
+                val existing = vaultRepository.getAgentMemoriesOnce().firstOrNull {
+                    it.key.equals(key, ignoreCase = true) && it.agentId == targetAgentId
+                }
+                val entry = AgentMemoryEntry(
+                    id = existing?.id ?: UUID.randomUUID().toString(),
+                    agentId = targetAgentId,
+                    category = category,
+                    key = key.take(120),
+                    content = content.take(4000),
+                    createdAt = existing?.createdAt ?: System.currentTimeMillis(),
+                    updatedAt = System.currentTimeMillis(),
+                )
+                vaultRepository.upsertAgentMemory(entry)
+                val scopeLabel = if (targetAgentId == null) "global" else "agent-only"
+                ToolCallOutcome(
+                    output = "Saved encrypted $scopeLabel memory '${entry.key}' [${entry.category.label}].",
+                    mediaAssets = emptyList(),
+                    isError = false,
+                    durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
+                )
+            }
+
+            AgentToolEngine.TOOL_MEMORY_DELETE -> {
+                val key = argsObj.optString("key", "").trim()
+                if (key.isBlank()) {
+                    return ToolCallOutcome("Error: 'key' is required for memory_delete.", emptyList(), isError = true, durationMs = 1L)
+                }
+                val denied = requestAgentApprovalIfNeeded(
+                    toolName = call.name,
+                    riskLevel = AgentToolRiskLevel.WRITE,
+                    policy = policy,
+                ) {
+                    AgentToolEngine.buildMemoryDeleteApprovalSpec(call.argumentsJson)
+                }
+                if (denied != null) return ToolCallOutcome(denied, emptyList(), isError = true, durationMs = 1L)
+
+                val deleted = vaultRepository.deleteAgentMemoryByKey(key, activeAgent?.id)
+                val msg = if (deleted) {
+                    "Deleted memory entry matching '$key'."
+                } else {
+                    "No memory entry found with key '$key'."
+                }
+                ToolCallOutcome(msg, emptyList(), isError = !deleted, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+            }
+
+            AgentToolEngine.TOOL_VAULT_SEARCH -> {
+                val query = argsObj.optString("query", "").trim()
+                if (query.isBlank()) {
+                    return ToolCallOutcome("Error: 'query' is required for vault_search_chats.", emptyList(), isError = true, durationMs = 1L)
+                }
+                val matchingIds = vaultRepository.searchConversations(query)
+                if (matchingIds.isEmpty()) {
+                    return ToolCallOutcome("No past conversations matched '$query'.", emptyList(), isError = false, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+                }
+                val allConvs = vaultRepository.observeConversations().first()
+                val matches = allConvs.filter { it.id in matchingIds }.take(6)
+                val formatted = buildString {
+                    append("Matched ${matches.size} encrypted conversation(s) for \"$query\":\n")
+                    for (conv in matches) {
+                        append("\n• Chat: ${conv.title} (${conv.messageCount} msgs)\n")
+                        val snippets = vaultRepository.getMessagesOnce(conv.id)
+                            .filter { it.content.contains(query, ignoreCase = true) }
+                            .take(2)
+                        for (m in snippets) {
+                            append("  [${m.role}]: ${m.content.replace('\n', ' ').take(220)}\n")
+                        }
+                    }
+                }.trim()
+                ToolCallOutcome(formatted, emptyList(), isError = false, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+            }
+
+            AgentToolEngine.TOOL_GH_LIST_REPOS -> {
+                if (githubPat.isBlank()) {
+                    return ToolCallOutcome("GitHub PAT is not configured. Ask the user to add their GitHub Personal Access Token in Settings.", emptyList(), isError = true, durationMs = 1L)
+                }
+                val filter = argsObj.optString("filter", "").trim()
+                gitHubRepository.listRepositories(githubPat).fold(
+                    onSuccess = { repos ->
+                        val filtered = if (filter.isBlank()) repos else repos.filter {
+                            it.fullName.contains(filter, ignoreCase = true) ||
+                                it.description.contains(filter, ignoreCase = true)
+                        }
+                        val out = if (filtered.isEmpty()) {
+                            "No GitHub repositories matched filter '$filter'."
+                        } else {
+                            filtered.take(30).joinToString("\n") { r ->
+                                val vis = if (r.isPrivate) "private" else "public"
+                                "- ${r.fullName} ($vis, default: ${r.defaultBranch})${if (r.description.isNotBlank()) " — ${r.description.take(100)}" else ""}"
+                            }
+                        }
+                        ToolCallOutcome(out, emptyList(), isError = false, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+                    },
+                    onFailure = { err ->
+                        ToolCallOutcome("GitHub error: ${err.message}", emptyList(), isError = true, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+                    },
+                )
+            }
+
+            AgentToolEngine.TOOL_GH_LIST_BRANCHES -> {
+                if (githubPat.isBlank()) {
+                    return ToolCallOutcome("GitHub PAT is not configured in Settings.", emptyList(), isError = true, durationMs = 1L)
+                }
+                val owner = argsObj.optString("owner").trim()
+                val repo = argsObj.optString("repo").trim()
+                gitHubRepository.listBranches(githubPat, owner, repo).fold(
+                    onSuccess = { branches ->
+                        val out = branches.joinToString("\n") { b ->
+                            "- ${b.name}${if (b.isProtected) " (protected)" else ""}"
+                        }.ifBlank { "No branches found." }
+                        ToolCallOutcome(out, emptyList(), isError = false, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+                    },
+                    onFailure = { err ->
+                        ToolCallOutcome("GitHub error: ${err.message}", emptyList(), isError = true, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+                    },
+                )
+            }
+
+            AgentToolEngine.TOOL_GH_LIST_FILES -> {
+                if (githubPat.isBlank()) {
+                    return ToolCallOutcome("GitHub PAT is not configured in Settings.", emptyList(), isError = true, durationMs = 1L)
+                }
+                val owner = argsObj.optString("owner").trim()
+                val repo = argsObj.optString("repo").trim()
+                val path = argsObj.optString("path", "").trim()
+                val branch = argsObj.optString("branch", "").trim()
+                gitHubRepository.listContents(githubPat, owner, repo, path, branch).fold(
+                    onSuccess = { entries ->
+                        val out = entries.joinToString("\n") { e ->
+                            val kind = if (e.isDirectory) "[DIR]" else "[FILE ${e.sizeBytes}B]"
+                            "- $kind ${e.path}"
+                        }.ifBlank { "Directory is empty." }
+                        ToolCallOutcome(out, emptyList(), isError = false, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+                    },
+                    onFailure = { err ->
+                        ToolCallOutcome("GitHub error: ${err.message}", emptyList(), isError = true, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+                    },
+                )
+            }
+
+            AgentToolEngine.TOOL_GH_READ_FILE -> {
+                if (githubPat.isBlank()) {
+                    return ToolCallOutcome("GitHub PAT is not configured in Settings.", emptyList(), isError = true, durationMs = 1L)
+                }
+                val owner = argsObj.optString("owner").trim()
+                val repo = argsObj.optString("repo").trim()
+                val path = argsObj.optString("path").trim()
+                val branch = argsObj.optString("branch", "").trim()
+                gitHubRepository.fetchFileContent(githubPat, owner, repo, path, branch).fold(
+                    onSuccess = { file ->
+                        val body = if (file.contentText.length > 36_000) {
+                            file.contentText.take(36_000) + "\n…[truncated ${file.contentText.length - 36_000} chars]"
+                        } else {
+                            file.contentText
+                        }
+                        ToolCallOutcome(
+                            output = "File: $owner/$repo/${file.path} (sha: ${file.sha.take(10)}, ${file.sizeBytes} bytes)\n\n$body",
+                            mediaAssets = emptyList(),
+                            isError = false,
+                            durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
+                        )
+                    },
+                    onFailure = { err ->
+                        ToolCallOutcome("GitHub error: ${err.message}", emptyList(), isError = true, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+                    },
+                )
+            }
+
+            AgentToolEngine.TOOL_GH_COMMIT_FILE -> {
+                if (githubPat.isBlank()) {
+                    return ToolCallOutcome("GitHub PAT is not configured in Settings.", emptyList(), isError = true, durationMs = 1L)
+                }
+                val owner = argsObj.optString("owner").trim()
+                val repo = argsObj.optString("repo").trim()
+                val branch = argsObj.optString("branch", "main").trim().ifBlank { "main" }
+                val path = argsObj.optString("path").trim()
+                val commitMsg = argsObj.optString("commit_message").trim()
+                val content = argsObj.optString("content")
+
+                val denied = requestAgentApprovalIfNeeded(
+                    toolName = call.name,
+                    riskLevel = AgentToolRiskLevel.WRITE,
+                    policy = policy,
+                ) {
+                    AgentToolEngine.buildGitHubCommitApprovalSpec(call.argumentsJson)
+                }
+                if (denied != null) {
+                    return ToolCallOutcome(denied, emptyList(), isError = true, durationMs = 1L)
+                }
+
+                val previewRes = gitHubRepository.prepareCommitPreview(
+                    pat = githubPat,
+                    owner = owner,
+                    repo = repo,
+                    branch = branch,
+                    rawPath = path,
+                    content = content,
+                    commitMessage = commitMsg,
+                )
+                val preview = previewRes.getOrElse { err ->
+                    return ToolCallOutcome("GitHub commit preflight failed: ${err.message}", emptyList(), isError = true, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+                }
+                gitHubRepository.commitFile(githubPat, preview).fold(
+                    onSuccess = { committed ->
+                        val verb = if (committed.isUpdate) "Updated" else "Created"
+                        ToolCallOutcome(
+                            output = "$verb ${committed.path} on branch '${committed.branch}' (commit ${committed.commitSha}).\nURL: ${committed.htmlUrl}",
+                            mediaAssets = emptyList(),
+                            isError = false,
+                            durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
+                        )
+                    },
+                    onFailure = { err ->
+                        ToolCallOutcome("GitHub commit failed: ${err.message}", emptyList(), isError = true, durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L))
+                    },
+                )
+            }
+
+            else -> ToolCallOutcome("Unknown built-in agent tool: ${call.name}", emptyList(), isError = true, durationMs = 1L)
         }
     }
 
@@ -2537,12 +3318,16 @@ class ChatViewModel(
         usageRepository.clearMemoryCache()
         gitHubRepository.clearMemoryCache()
         sessionApprovedTools.clear()
+        runApprovedAgentKeys.clear()
         creditBalance.value = null
         openRouterAlert.value = null
         liveArtifactPreview.value = null
         gitHubState.value = GitHubStudioUiState()
         pendingBackupPassphrase = ""
         backupImportState.value = null
+        agentRunState.value = AgentRunState()
+        pendingAgentApproval.value = null
+        lastWebhookTestResult.value = null
     }
 
     fun setThemeMode(mode: ThemeMode) {
@@ -2631,6 +3416,9 @@ class ChatViewModel(
                         conversations = snapshot.conversations,
                         messages = snapshot.messages,
                         skills = snapshot.skills,
+                        agentProfiles = snapshot.agentProfiles,
+                        agentMemories = snapshot.agentMemories,
+                        customWebhooks = snapshot.customWebhooks,
                     )
                 }
             }
@@ -2652,6 +3440,9 @@ class ChatViewModel(
                     messages = snapshot.messages,
                     passphrase = passphrase.trim(),
                     skills = snapshot.skills,
+                    agentProfiles = snapshot.agentProfiles,
+                    agentMemories = snapshot.agentMemories,
+                    customWebhooks = snapshot.customWebhooks,
                 )
                 val name = exportManager.suggestedFilename("aetherrouter_vault", ExportFormat.ENCRYPTED_VAULT)
                 name to payload
@@ -4460,6 +5251,233 @@ class ChatViewModel(
         }
     }
 
+    // --- Autonomous Agent Studio, Long-Term Memory Vault & Custom REST Webhooks ---
+
+    fun saveAgentProfile(
+        profile: AgentProfile,
+        activateInCurrentChat: Boolean = false,
+        onSaved: ((AgentProfile) -> Unit)? = null,
+    ) {
+        val cleanName = profile.name.trim()
+        if (cleanName.isBlank()) {
+            showSnackbar("Agent name is required")
+            return
+        }
+        viewModelScope.launch {
+            val saved = profile.copy(
+                name = cleanName.take(80),
+                tagline = profile.tagline.trim().take(180),
+                systemDirective = profile.systemDirective.trim(),
+                maxAutonomousSteps = profile.maxAutonomousSteps.coerceIn(3, 25),
+                updatedAt = System.currentTimeMillis(),
+            )
+            vaultRepository.upsertAgentProfile(saved)
+            if (activateInCurrentChat) {
+                attachAgentToCurrentChatInternal(saved)
+            }
+            onSaved?.invoke(saved)
+            showSnackbar("Saved agent '${saved.name}'")
+        }
+    }
+
+    fun deleteAgentProfile(agentId: String) {
+        viewModelScope.launch {
+            vaultRepository.deleteAgentProfile(agentId)
+            if (draftConfig.value.activeAgentId == agentId) {
+                draftConfig.value = draftConfig.value.copy(activeAgentId = null)
+            }
+            if (agentRunState.value.agentId == agentId) {
+                agentRunState.value = AgentRunState()
+            }
+            showSnackbar("Agent profile deleted")
+        }
+    }
+
+    fun activateAgentInCurrentChat(agent: AgentProfile) {
+        viewModelScope.launch {
+            attachAgentToCurrentChatInternal(agent)
+            showSnackbar("Agent Mode active: ${agent.name}")
+        }
+    }
+
+    private suspend fun attachAgentToCurrentChatInternal(agent: AgentProfile) {
+        val allModels = vaultRepository.observeModels().first() +
+            vaultRepository.getCustomLlmProvidersOnce().filter { it.isEnabled }.flatMap { it.models }
+        val matchedModel = agent.preferredModelId.takeIf { it.isNotBlank() }?.let { targetId ->
+            allModels.firstOrNull { it.id == targetId }
+        }
+        val conv = activeConversationId.value?.let { vaultRepository.getConversation(it) }
+        if (conv != null) {
+            vaultRepository.updateConversation(
+                conv.copy(
+                    activeAgentId = agent.id,
+                    modelId = matchedModel?.id ?: conv.modelId,
+                    providerId = matchedModel?.providerId?.ifBlank { "openrouter" } ?: conv.providerId,
+                    contextWindowLimit = matchedModel?.contextLength?.coerceAtLeast(8_192) ?: conv.contextWindowLimit,
+                    webSearchEnabled = agent.enableWebSearch,
+                    personaId = agent.linkedPersonaId ?: conv.personaId,
+                ),
+            )
+        } else {
+            draftConfig.value = draftConfig.value.copy(
+                activeAgentId = agent.id,
+                modelId = matchedModel?.id ?: draftConfig.value.modelId,
+                providerId = matchedModel?.providerId?.ifBlank { "openrouter" } ?: draftConfig.value.providerId,
+                contextWindowLimit = matchedModel?.contextLength?.coerceAtLeast(8_192) ?: draftConfig.value.contextWindowLimit,
+                webSearchEnabled = agent.enableWebSearch,
+            )
+        }
+        if (!streamingState.value.isStreaming) {
+            agentRunState.value = AgentRunState()
+        }
+    }
+
+    fun detachAgentFromCurrentChat() {
+        viewModelScope.launch {
+            val conv = activeConversationId.value?.let { vaultRepository.getConversation(it) }
+            if (conv != null) {
+                vaultRepository.updateConversation(conv.copy(activeAgentId = null))
+            } else {
+                draftConfig.value = draftConfig.value.copy(activeAgentId = null)
+            }
+            if (!streamingState.value.isStreaming) {
+                agentRunState.value = AgentRunState()
+            }
+            showSnackbar("Switched back to standard chat")
+        }
+    }
+
+    fun pauseActiveAgentRun() {
+        if (!agentRunState.value.isActiveRun) return
+        isAgentPaused.value = true
+        agentRunState.value = agentRunState.value.copy(
+            status = AgentRunStatus.PAUSED,
+            activeActionLabel = "Pausing after current action…",
+        )
+    }
+
+    fun resumeActiveAgentRun(steeringNote: String = "") {
+        val clean = steeringNote.trim()
+        isAgentPaused.value = false
+        agentRunState.value = agentRunState.value.copy(
+            status = AgentRunStatus.RUNNING,
+            queuedSteeringNote = clean,
+            activeActionLabel = if (clean.isNotBlank()) "Applying guidance & resuming…" else "Resuming run…",
+        )
+        agentResumeDeferred?.complete(clean)
+        agentResumeDeferred = null
+    }
+
+    fun stopActiveAgentRun() {
+        stopStreaming()
+    }
+
+    fun dismissAgentRunBanner() {
+        if (!agentRunState.value.isActiveRun) {
+            agentRunState.value = AgentRunState()
+        }
+    }
+
+    fun saveAgentMemory(entry: AgentMemoryEntry) {
+        val cleanKey = entry.key.trim()
+        val cleanContent = entry.content.trim()
+        if (cleanKey.isBlank() || cleanContent.isBlank()) {
+            showSnackbar("Memory key and content are required")
+            return
+        }
+        viewModelScope.launch {
+            val saved = entry.copy(
+                key = cleanKey.take(120),
+                content = cleanContent.take(4000),
+                updatedAt = System.currentTimeMillis(),
+            )
+            vaultRepository.upsertAgentMemory(saved)
+            showSnackbar("Saved encrypted memory '${saved.key}'")
+        }
+    }
+
+    fun deleteAgentMemory(memoryId: String) {
+        viewModelScope.launch {
+            vaultRepository.deleteAgentMemory(memoryId)
+            showSnackbar("Memory deleted")
+        }
+    }
+
+    fun saveCustomWebhook(
+        webhook: CustomWebhookTool,
+        onSaved: ((CustomWebhookTool) -> Unit)? = null,
+    ) {
+        val cleanName = webhook.name.trim()
+        val cleanUrl = webhook.urlTemplate.trim()
+        if (cleanName.isBlank() || cleanUrl.isBlank()) {
+            showSnackbar("Webhook name and URL template are required")
+            return
+        }
+        viewModelScope.launch {
+            val cleanSlug = webhook.slug.ifBlank { cleanName }
+                .lowercase()
+                .replace(Regex("[^a-z0-9_]+"), "_")
+                .trim('_')
+                .ifBlank { "webhook" }
+            val saved = webhook.copy(
+                name = cleanName.take(80),
+                slug = cleanSlug.take(40),
+                description = webhook.description.trim().take(320),
+                httpMethod = webhook.normalizedMethod(),
+                urlTemplate = cleanUrl,
+                updatedAt = System.currentTimeMillis(),
+            )
+            vaultRepository.upsertCustomWebhook(saved)
+            onSaved?.invoke(saved)
+            showSnackbar("Saved webhook '${saved.name}'")
+        }
+    }
+
+    fun deleteCustomWebhook(webhookId: String) {
+        viewModelScope.launch {
+            vaultRepository.deleteCustomWebhook(webhookId)
+            if (lastWebhookTestResult.value?.first == webhookId) {
+                lastWebhookTestResult.value = null
+            }
+            showSnackbar("Webhook deleted")
+        }
+    }
+
+    fun toggleCustomWebhookEnabled(webhookId: String) {
+        viewModelScope.launch {
+            val target = vaultRepository.getCustomWebhooksOnce().firstOrNull { it.id == webhookId } ?: return@launch
+            vaultRepository.upsertCustomWebhook(
+                target.copy(isEnabled = !target.isEnabled, updatedAt = System.currentTimeMillis()),
+            )
+        }
+    }
+
+    fun testCustomWebhook(webhook: CustomWebhookTool, sampleArgs: Map<String, String>) {
+        if (testingWebhookId.value != null) return
+        viewModelScope.launch {
+            testingWebhookId.value = webhook.id
+            val vaultKeys = vaultRepository.getVaultApiKeysOnce()
+            val result = customWebhookClient.execute(
+                webhook = webhook,
+                args = sampleArgs,
+                vaultKeys = vaultKeys,
+            )
+            lastWebhookTestResult.value = webhook.id to result
+            testingWebhookId.value = null
+            showSnackbar(
+                if (result.isSuccess) {
+                    "Webhook OK (HTTP ${result.statusCode} • ${result.durationMs}ms)"
+                } else {
+                    "Webhook failed: ${result.errorMessage.ifBlank { "HTTP ${result.statusCode}" }}"
+                },
+            )
+        }
+    }
+
+    fun clearWebhookTestResult() {
+        lastWebhookTestResult.value = null
+    }
+
     private suspend fun ensureActiveConversation(initialTitle: String = "New Conversation"): Conversation {
         val currentId = activeConversationId.value
         if (currentId != null) {
@@ -4483,6 +5501,7 @@ class ChatViewModel(
             fallbackModelIds = draft.fallbackModelIds,
             enabledSkillIds = draft.enabledSkillIds,
             disabledGlobalSkillIds = draft.disabledGlobalSkillIds,
+            activeAgentId = draft.activeAgentId,
             systemPromptOverride = draft.systemPromptOverride,
             temperature = draft.temperature,
             topP = draft.topP,
@@ -4518,6 +5537,7 @@ class ChatViewModel(
                 voiceEngineManager = container.voiceEngineManager,
                 usageRepository = container.usageRepository,
                 gitHubRepository = container.gitHubRepository,
+                customWebhookClient = container.customWebhookClient,
             ) as T
         }
     }
